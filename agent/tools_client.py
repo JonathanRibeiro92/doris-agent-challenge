@@ -1,0 +1,91 @@
+"""Cliente HTTP assíncrono para as tools do proxy (envelope {ok, data, error})."""
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+import httpx
+
+from config import Settings
+
+
+class ToolError(Exception):
+    def __init__(self, message: str, code: str = "tool_error", status: int = 0,
+                 retryable: bool = False) -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.status = status
+        self.retryable = retryable
+
+
+class ToolsClient:
+    def __init__(self, settings: Settings, client: httpx.AsyncClient | None = None) -> None:
+        self.settings = settings
+        self._client = client or httpx.AsyncClient(
+            base_url=settings.proxy_url,
+            timeout=httpx.Timeout(settings.tool_timeout_s),
+        )
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+    async def call(self, tool: str, conversation_id: str, **payload: Any) -> dict[str, Any]:
+        body = {"conversation_id": conversation_id, **payload}
+        last_error: ToolError | None = None
+        for attempt in range(self.settings.max_retries + 1):
+            try:
+                response = await self._client.post(f"/tools/{tool}", json=body)
+            except httpx.HTTPError as exc:
+                last_error = ToolError(f"falha de rede ao chamar {tool}: {exc}", "network", 0, True)
+            else:
+                try:
+                    data = response.json()
+                except ValueError:
+                    data = {}
+                if not isinstance(data, dict):
+                    data = {}
+                if data.get("ok") is True:
+                    result = data.get("data")
+                    return result if isinstance(result, dict) else {}
+                error = data.get("error") if isinstance(data.get("error"), dict) else {}
+                last_error = ToolError(
+                    str(error.get("message") or f"{tool} falhou (HTTP {response.status_code})"),
+                    str(error.get("code") or "tool_error"),
+                    response.status_code,
+                    bool(error.get("retryable")),
+                )
+                if response.status_code < 500 or not last_error.retryable:
+                    raise last_error
+            if attempt < self.settings.max_retries:
+                await asyncio.sleep(0.25 * (attempt + 1))
+        assert last_error is not None
+        raise last_error
+
+    async def search(self, cid: str, query: str, limit: int = 8) -> list[dict[str, Any]]:
+        data = await self.call("search_by_text", cid, query=query, limit=min(12, max(1, limit)))
+        products = data.get("products")
+        return [p for p in products if isinstance(p, dict)] if isinstance(products, list) else []
+
+    async def garment(self, cid: str, search_item_id: str) -> dict[str, Any]:
+        return await self.call("garment_creation", cid, search_item_id=search_item_id)
+
+    async def tryon(self, cid: str, garment_id: str) -> dict[str, Any]:
+        return await self.call("tryon", cid, garment_ids=[garment_id], avatar_pose="NORMAL")
+
+    async def looks(self, cid: str, limit: int = 20) -> list[dict[str, Any]]:
+        data = await self.call("looks", cid, limit=limit)
+        looks = data.get("looks")
+        return [lk for lk in looks if isinstance(lk, dict)] if isinstance(looks, list) else []
+
+    async def wardrobe(self, cid: str, garment_types: list[str] | None = None) -> list[dict[str, Any]]:
+        payload = {"garment_types": garment_types} if garment_types else {}
+        data = await self.call("wardrobe", cid, **payload)
+        garments = data.get("garments")
+        return [g for g in garments if isinstance(g, dict)] if isinstance(garments, list) else []
+
+    async def avatar(self, cid: str) -> dict[str, Any]:
+        return await self.call("avatar", cid)
+
+    async def show(self, cid: str, kind: str, value: str) -> None:
+        await self.call("show_artifact", cid, type=kind, value=value)

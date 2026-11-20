@@ -16,6 +16,10 @@ services:
     env_file: .env
     environment:
       PROXY_URL: http://proxy:3000
+      AGENT_DB_PATH: /app/data/agent.db
+    volumes:
+      - agent-data:/app/data
 
 volumes:
   proxy-data: {}
+  agent-data: {}

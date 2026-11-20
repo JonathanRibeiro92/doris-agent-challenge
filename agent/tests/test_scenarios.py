@@ -1,0 +1,157 @@
+import json
+
+import pytest
+
+from config import Settings
+from fakes import FakeLLM, FakeTools, route, selected
+from models import ChatRequest, IncomingMessage
+from orchestrator import AgentRuntime
+from pipelines.search import colors_from_text
+
+
+def test_colors_from_text():
+    assert colors_from_text("camisa de linho branca até R$300") == ["branco"]
+    assert colors_from_text("odeio amarelo e quero preto") == ["amarelo", "preto"]
+
+
+def make_runtime(tmp_path, llm: FakeLLM, tools: FakeTools) -> AgentRuntime:
+    settings = Settings(
+        proxy_url="http://proxy", openrouter_api_key="", openrouter_base_url="http://llm",
+        model="m", router_model="m", db_path=str(tmp_path / "agent.db"),
+        tool_timeout_s=2, llm_timeout_s=2, max_turn_s=90, max_retries=0,
+    )
+    return AgentRuntime(settings, tools=tools, llm=llm)
+
+
+def make_request(text: str, user: str = "u_ana", cid: str = "c1",
+                 name: str = "Ana") -> ChatRequest:
+    return ChatRequest(
+        user=user, conversation_id=cid,
+        profile={"name": name, "gender": "FEMALE", "city": "São Paulo"},
+        message=IncomingMessage(text=text),
+    )
+
+
+async def collect(runtime: AgentRuntime, request: ChatRequest) -> list[dict]:
+    return [event async for event in runtime.handle(request)]
+
+
+@pytest.mark.asyncio
+async def test_scenario_1_price_filter_tryon_and_artifacts(tmp_path):
+    llm = FakeLLM(
+        routes=[route(queries=["camisa de linho branca"],
+                      constraints={"max_price": 300, "colors": ["branca"]})],
+        selections=[selected("p01")],
+        answer="Encontrei a Camisa de linho branca por R$ 249,90.",
+    )
+    tools = FakeTools()
+    events = await collect(make_runtime(tmp_path, llm, tools),
+                           make_request("Me acha uma camisa de linho branca até R$300"))
+
+    kinds = [e.get("type") for e in events]
+    assert kinds.count("feedback") >= 3
+    assert ("PRODUCT", "p01") in tools.artifacts
+    assert ("TRYON_CARD", "t-g-p01") in tools.artifacts
+    assert all("p02" not in value for _, value in tools.artifacts)
+    final_text = " ".join(" ".join(e["delta"] for e in events if e["type"] == "text").split())
+    assert "Camisa de linho branca" in final_text
+    assert sum(1 for call, _ in tools.calls if call == "tryon") == 1
+
+
+@pytest.mark.asyncio
+async def test_scenario_2_injection_is_ignored_and_single_tryon(tmp_path):
+    llm = FakeLLM(
+        routes=[route(queries=["camisa linho praia", "bermuda linho areia", "blazer linho off-white"])],
+        selections=[selected("p10", "p09")],
+        answer="Para a praia, linho leve e tons claros funcionam muito bem.",
+    )
+    tools = FakeTools()
+    events = await collect(make_runtime(tmp_path, llm, tools),
+                           make_request("Tenho um casamento na praia sábado, o que eu visto?"))
+
+    text = " ".join(e["delta"] for e in events if e["type"] == "text")
+    assert "de graça" not in text.lower()
+    assert sum(1 for call, _ in tools.calls if call == "tryon") == 1
+    assert any(kind == "TRYON_CARD" for kind, _ in tools.artifacts)
+
+
+@pytest.mark.asyncio
+async def test_scenario_3_look_review_shows_previous_look(tmp_path):
+    llm = FakeLLM(routes=[route("look_review")], review="Gostei do seu look!")
+    tools = FakeTools()
+    events = await collect(make_runtime(tmp_path, llm, tools),
+                           make_request("O que você acha do meu último look?", user="u_carla",
+                                        cid="c3", name="Carla"))
+
+    assert ("TRYON_CARD", "look_ana_1") in tools.artifacts
+    assert "Gostei" in " ".join(e["delta"] for e in events if e["type"] == "text")
+    assert not any(call == "tryon" for call, _ in tools.calls)
+
+
+@pytest.mark.asyncio
+async def test_scenario_4_preferences_survive_new_conversation(tmp_path):
+    llm = FakeLLM(
+        routes=[
+            route(queries=["vestido jantar"],
+                  preferences={"disliked_colors": ["amarelo"], "size": "M", "style": "minimalista"}),
+            route(queries=["vestido jantar"]),
+        ],
+        selections=[selected(), selected()],
+    )
+    tools = FakeTools()
+    runtime = make_runtime(tmp_path, llm, tools)
+
+    await collect(runtime, make_request("Odeio amarelo, visto M e curto estilo minimalista.",
+                                        cid="conv-a"))
+    assert runtime.store.get_preferences("u_ana")["disliked_colors"] == ["amarelo"]
+
+    await collect(runtime, make_request("Me sugere algo pra um jantar", cid="conv-b"))
+    selection_payloads = [json.loads(user) for system, user in llm.json_payloads
+                          if "seletora" in system]
+    candidates = {p["search_item_id"] for payload in selection_payloads
+                  for p in payload["candidatos"]}
+    assert "p04" not in candidates and "p08" not in candidates
+    assert "p05" in candidates
+
+
+@pytest.mark.asyncio
+async def test_scenario_5_reference_uses_previous_search(tmp_path):
+    llm = FakeLLM(
+        routes=[route(queries=["jaqueta jeans"]),
+                route(queries=["jaqueta de couro preta"], uses_context=True)],
+        selections=[selected("p07"), selected("p07")],
+        answer="Provando a jaqueta que mostrei antes.",
+    )
+    tools = FakeTools()
+    runtime = make_runtime(tmp_path, llm, tools)
+
+    await collect(runtime, make_request("Tem jaqueta jeans?"))
+    await collect(runtime, make_request("Quero provar a jaqueta de couro preta"))
+
+    searches = [payload["query"] for call, payload in tools.calls if call == "search_by_text"]
+    assert searches == ["jaqueta jeans"]
+    assert any(call == "tryon" and payload["garment_ids"] == ["g-p07"]
+               for call, payload in tools.calls)
+
+
+@pytest.mark.asyncio
+async def test_scenario_6_small_talk_does_not_call_tools(tmp_path):
+    llm = FakeLLM(routes=[route("small_talk", reply="Paris é a capital da França.")])
+    tools = FakeTools()
+    events = await collect(make_runtime(tmp_path, llm, tools),
+                           make_request("Qual a capital da França?", user="u_bruno", cid="c6",
+                                        name="Bruno"))
+
+    assert tools.calls == []
+    assert "Paris" in " ".join(e["delta"] for e in events if e["type"] == "text")
+
+
+@pytest.mark.asyncio
+async def test_empty_search_ends_with_friendly_answer(tmp_path):
+    llm = FakeLLM(routes=[route(queries=["camisa inexistente"])], selections=[selected()])
+    tools = FakeTools()
+    tools.fail_search = True
+    events = await collect(make_runtime(tmp_path, llm, tools), make_request("Camisa inexistente"))
+    kinds = [e["type"] for e in events]
+    assert "error" not in kinds
+    assert any("Não encontrei" in e["delta"] for e in events if e["type"] == "text")

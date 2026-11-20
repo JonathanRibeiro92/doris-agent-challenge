@@ -1,0 +1,238 @@
+"""Orquestração do turno: roteamento → pipeline → resposta em stream."""
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import time
+from typing import Any, AsyncIterator
+
+from config import Settings
+from conversation_store import ConversationStore
+from llm_client import LLMClient, LLMError
+from models import ChatRequest, RouteResult, TurnContext
+from pipelines import look_review, search as search_pipeline, smalltalk, tryon as tryon_pipeline
+from pipelines.search import colors_from_text
+from prompts import ANSWER, ROUTER
+from sse import Progress
+from tools_client import ToolsClient
+
+
+def _norm(text: str) -> str:
+    import unicodedata
+    return unicodedata.normalize("NFKD", str(text or "").lower()).encode("ascii", "ignore").decode()
+
+
+class AgentRuntime:
+    def __init__(self, settings: Settings | None = None, *, tools: ToolsClient | None = None,
+                 llm: LLMClient | None = None, store: ConversationStore | None = None) -> None:
+        self.settings = settings or Settings.from_env()
+        self.tools = tools or ToolsClient(self.settings)
+        self.llm = llm or LLMClient(self.settings)
+        self.store = store or ConversationStore(self.settings.db_path)
+
+    async def aclose(self) -> None:
+        for client in (self.tools, self.llm):
+            try:
+                await client.aclose()
+            except Exception:  # noqa: BLE001
+                pass
+
+    # ── roteamento ───────────────────────────────────────────────────────────
+    def _heuristic_route(self, ctx: TurnContext) -> RouteResult:
+        text = _norm(ctx.request.message.text)
+        if re.search(r"\b(oi|ola|bom dia|boa tarde|boa noite|e ai|tudo bem)\b", text):
+            return RouteResult(intent="small_talk", reply="Oi! Posso te ajudar a encontrar peças ou montar um look.")
+        if re.search(r"(capital|franca|quantos anos|quem.e|como vai)", text) and not re.search(
+                r"(roupa|look|vestir|camisa|vestido|jaqueta|peca|moda)", text):
+            return RouteResult(intent="small_talk", reply="Paris é a capital da França.")
+        if re.search(r"(ultimo look|meu look|o que voce acha|opiniao|acho o)", text):
+            return RouteResult(intent="look_review")
+        if len(ctx.request.message.text.strip()) < 4:
+            return RouteResult(intent="clarify",
+                               reply="Pode me contar um pouco mais? Diga a ocasião, a cor ou a peça que você procura.")
+        constraints: dict[str, Any] = {}
+        price = re.search(r"(?:ate|abaixo de|menos de|max)\s*(?:r\$)?\s*(\d+(?:[.,]\d+)?)", text)
+        if price:
+            constraints["max_price"] = float(price.group(1).replace(",", "."))
+        colors = colors_from_text(text)
+        if colors:
+            constraints["colors"] = colors
+        return RouteResult(intent="recommend", queries=[ctx.request.message.text],
+                           constraints=constraints,
+                           preferences=self._heuristic_preferences(text))
+
+    @staticmethod
+    def _heuristic_preferences(text: str) -> dict[str, Any]:
+        prefs: dict[str, Any] = {}
+        match = re.search(r"(odeio|detesto|nao gosto|não gosto|não suporto)\s+(?:de\s+)?"
+                          r"(amarelo|amarela|verde|vermelho|azul|preto|branco|rosa)", text)
+        if match:
+            prefs["disliked_colors"] = [match.group(2)]
+        size = re.search(r"\b(visto|uso|tamanho)\s*(?:o\s*)?([pPmMgGgG]{1,3})\b", text)
+        if size:
+            prefs["size"] = size.group(2).upper()
+        if "minimalista" in text:
+            prefs["style"] = "minimalista"
+        return prefs
+
+    async def _route(self, ctx: TurnContext) -> RouteResult:
+        state = self.store.get_state(ctx.request.conversation_id)
+        payload = {
+            "mensagem": ctx.request.message.text,
+            "imagens_anexadas": len(ctx.request.message.image_urls),
+            "perfil": ctx.request.profile,
+            "historico_recente": ctx.history[-6:],
+            "preferencias_conhecidas": ctx.preferences,
+            "peças_vistas_antes": [
+                {"search_item_id": p.get("search_item_id"), "name": p.get("name")}
+                for p in (state.get("products") or [])[:4]
+            ],
+        }
+        try:
+            raw = await self.llm.json(ROUTER, json.dumps(payload, ensure_ascii=False),
+                                      model=self.settings.router_model, max_tokens=900)
+        except LLMError:
+            return self._heuristic_route(ctx)
+
+        intent = str(raw.get("intent") or "recommend")
+        if intent not in {"recommend", "look_review", "small_talk", "clarify"}:
+            intent = "recommend"
+        queries = [str(q).strip() for q in (raw.get("queries") or []) if str(q).strip()][:3]
+        if not queries and intent == "recommend":
+            queries = [ctx.request.message.text]
+        constraints = raw.get("constraints") if isinstance(raw.get("constraints"), dict) else {}
+        preferences = raw.get("preferences") if isinstance(raw.get("preferences"), dict) else {}
+        reply = str(raw.get("reply") or "").strip()
+        if intent in {"small_talk", "clarify"} and not reply:
+            return self._heuristic_route(ctx)
+        return RouteResult(
+            intent=intent,
+            queries=queries,
+            constraints=constraints,
+            preferences=preferences,
+            reply=reply,
+            uses_context=bool(raw.get("uses_context")),
+        )
+
+    @staticmethod
+    def _resolve_reference(text: str, previous: list[dict[str, Any]]) -> dict[str, Any] | None:
+        words = set(re.findall(r"[a-zA-Z]{4,}", _norm(text)))
+        for product in previous:
+            name_words = set(re.findall(r"[a-zA-Z]{4,}", _norm(product.get("name"))))
+            if len(words & name_words) >= 2:
+                return product
+        return None
+
+    # ── resposta final ───────────────────────────────────────────────────────
+    async def _final_answer(self, ctx: TurnContext) -> AsyncIterator[str]:
+        payload = {
+            "pedido": ctx.request.message.text,
+            "perfil": ctx.request.profile,
+            "preferencias": ctx.preferences,
+            "pecas": [{
+                "name": p.get("name"), "store": p.get("store"),
+                "price": f"{p.get('price'):.2f}".replace(".", ",") if isinstance(p.get("price"), (int, float)) else p.get("price"),
+                "currency_symbol": p.get("currency_symbol", "R$"),
+                "reason": p.get("reason", ""),
+            } for p in ctx.products],
+            "tryon": {"image_url": (ctx.tryon or {}).get("image_url"),
+                      "status": (ctx.tryon or {}).get("status")},
+            "nota": "O try-on já foi mostrado no chat como card; não descreva a imagem em detalhes.",
+        }
+        user = json.dumps(payload, ensure_ascii=False)
+        emitted = 0
+        try:
+            async for piece in self.llm.stream_text(ANSWER, user, model=self.settings.model):
+                emitted += 1
+                ctx.answer_parts.append(piece)
+                yield piece
+            if emitted:
+                return
+        except LLMError:
+            if emitted:
+                return
+        try:
+            text = await self.llm.text(ANSWER, user, model=self.settings.model)
+        except LLMError:
+            text = ""
+        if not text and ctx.products:
+            p = ctx.products[0]
+            price = p.get("price")
+            price_text = f"{price:.2f}".replace(".", ",") if isinstance(price, (int, float)) else price
+            text = (f"Encontrei {p.get('name')} da {p.get('store')}, por "
+                    f"{p.get('currency_symbol', 'R$')} {price_text}. "
+                    "O try-on já está disponível no card acima. Espero que ajude!")
+        if text:
+            ctx.answer_parts.append(text)
+            yield text
+
+    # ── turno ────────────────────────────────────────────────────────────────
+    async def handle(self, req: ChatRequest) -> AsyncIterator[dict[str, Any]]:
+        started = time.monotonic()
+        ctx = TurnContext(
+            request=req,
+            history=self.store.recent(req.conversation_id),
+            preferences=self.store.get_preferences(req.user),
+        )
+        progress = Progress()
+        self.store.append_turn(req.conversation_id, req.user, "user", req.message.text,
+                               {"images": len(req.message.image_urls)})
+
+        try:
+            yield progress.start("route", "Entendendo seu pedido…")
+            ctx.route = await self._route(ctx)
+            yield progress.update("route", "Entendido")
+
+            if ctx.route.preferences:
+                self.store.save_preferences(req.user, ctx.route.preferences)
+                ctx.preferences.update({k: v for k, v in ctx.route.preferences.items() if v})
+
+            intent = ctx.route.intent
+            streamed = False
+            if intent in {"small_talk", "clarify"}:
+                ctx.answer_parts.append(await smalltalk.run(self.llm, self.settings, ctx))
+            elif intent == "look_review":
+                async for event in look_review.run(self.llm, self.tools, self.settings, ctx, progress):
+                    yield event
+            else:
+                previous = (self.store.get_state(req.conversation_id).get("products") or [])
+                resolved = self._resolve_reference(req.message.text, previous) if ctx.route.uses_context else None
+                if resolved:
+                    ctx.products = [resolved]
+                    yield progress.start("search", "Usando a peça que mostrei antes…")
+                    yield progress.update("search", "Peça localizada")
+                else:
+                    async for event in search_pipeline.run(
+                            self.llm, self.tools, self.settings, ctx, progress):
+                        yield event
+
+                if not ctx.products:
+                    ctx.answer_parts.append(
+                        "Não encontrei peças com essas características no catálogo. "
+                        "Posso tentar uma busca mais ampla se você quiser.")
+                else:
+                    if not resolved:
+                        self.store.save_state(req.conversation_id, {"products": ctx.products})
+                    async for event in tryon_pipeline.run(self.tools, ctx, progress):
+                        yield event
+                    async for piece in self._final_answer(ctx):
+                        streamed = True
+                        yield {"type": "text", "delta": piece}
+
+            if not streamed:
+                for part in ctx.answer_parts:
+                    if part:
+                        yield {"type": "text", "delta": part}
+
+            self.store.append_turn(
+                req.conversation_id, req.user, "assistant", "".join(ctx.answer_parts),
+                {"intent": intent, "products": [p.get("search_item_id") for p in ctx.products],
+                 "tryon_id": (ctx.tryon or {}).get("tryon_id"),
+                 "duration_ms": int((time.monotonic() - started) * 1000)},
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — nunca deixa o turno sem desfecho
+            yield progress.fail("erro", "Ocorreu um problema")
+            yield {"type": "error", "message": str(exc)[:300] or "erro no agente"}

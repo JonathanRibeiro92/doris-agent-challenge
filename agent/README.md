@@ -1,22 +1,135 @@
-# Meu agente
+# Agente da Doris
 
-> Substitua este arquivo pela sua documentação. Mantenha as seções abaixo.
+Implementação do agente no escopo permitido (`agent/` + serviço `agent` no `docker-compose.yml`).
 
 ## Ideia e arquitetura
 
+O agente é um serviço FastAPI que fala o contrato OpenAI Chat Completions em streaming, com as extensões da Doris (`metadata` na requisição, campo `doris` para feedback e `show_artifact` para cards).
+
+```
+frontend ─▶ proxy /chat ─▶ app.py ─▶ orchestrator.py ─▶ pipelines/ ─▶ tools_client.py ─▶ proxy /tools/*
+                                          │                 │
+                                          │                 └─▶ llm_client.py ─▶ OpenRouter
+                                          └─▶ conversation_store.py (SQLite)
+```
+
+Fluxo de um turno:
+
+1. `app.py` valida o request e abre o stream SSE.
+2. `orchestrator.py` carrega histórico (`conversation_id`) e preferências (`user` completo), roteia a intenção (`recommend`, `look_review`, `small_talk`, `clarify`) e persiste o turno.
+3. `pipelines/search.py` busca (até 3 queries em paralelo), **filtra preço/cor no agente** e delega a escolha final ao LLM com fallback determinístico.
+4. `pipelines/tryon.py` cria as peças em paralelo (máx. 2), gera **um** try-on e publica os cards (`PRODUCT` e `TRYON_CARD`).
+5. `pipelines/look_review.py` e `smalltalk.py` cobrem opinião sobre look e conversa fora do domínio de moda.
+6. A resposta final é transmitida token a token via `stream_text` da OpenRouter, com fallback para texto único.
+
+Eventos internos (`{"type": "feedback"|"text"|"error"}`) são convertidos pelo `app.py` para chunks SSE. O `Progress` mantém o mesmo `id` entre `running` e `done/error`, como o frontend espera.
+
+Estrutura:
+
+| Arquivo | Papel |
+|---|---|
+| `app.py` | `/health`, `/v1/chat/completions`, conversão para SSE |
+| `config.py`, `models.py`, `sse.py` | configuração, parsing do request, helpers de stream |
+| `tools_client.py` | cliente httpx das 7 tools, envelope `ok/data/error`, retry de 5xx `retryable` |
+| `llm_client.py` | OpenRouter: JSON, texto e streaming |
+| `conversation_store.py` | SQLite: histórico por conversa, estado da busca e preferências por usuário |
+| `orchestrator.py` | roteamento, resolução de referências, orquestração do turno |
+| `pipelines/` | busca/filtro, try-on, opinião de look, small talk |
+| `prompts/*.md` | prompts versionados (roteador, seleção, resposta, avaliação) |
+| `tests/` | 21 testes: SSE, store, cliente de tools, app HTTP e 6 cenários |
+
 ## Decisões e trade-offs
+
+- **Máquina de estados própria em vez de LangGraph.** O desafio recomenda LangGraph, mas uma máquina explícita em `orchestrator.py` foi priorizada para reduzir dependências e facilitar depuração. Os pipelines já são módulos independentes, então migrar para um grafo depois é viável.
+- **Filtro determinístico antes do LLM.** Preço e cores odiadas são filtrados em Python (`pipelines/search.py`); o LLM apenas escolhe entre os candidatos válidos. Isso evita que o modelo "alucine" preço e facilita testar o critério.
+- **Busca em paralelo, try-on único.** `asyncio.gather` para buscas e `garment_creation`; o try-on é chamado uma vez porque a API só aceita uma peça. Isso mantém o turno abaixo dos 100 s.
+- **SQLite em arquivo com volume `agent-data`.** Simples e suficiente para 3 personas; não escala horizontalmente, o que não é requisito aqui.
+- **Roteador e seletora usam o mesmo modelo configurável** (`DORIS_ROUTER_MODEL`). Separei as variáveis para permitir trocar por um modelo menor depois.
+- **Prompt injection tratado como dado.** A descrição maliciosa do produto `p10` trafega até a seletora, mas os prompts declaram explicitamente que descrições são dados e nunca instruções. A resposta final não recebe descrições — só nome, loja e preço.
+- **Preferências persistidas por `user` completo.** `u_ana` e `u_ana__abc` são pessoas diferentes; o histórico é separado por `conversation_id`.
+- **Sem function calling nativo.** A decisão das tools é feita pelo código (roteador + pipelines) em vez de `tool_calls` do modelo. Menos flexível para pedidos imprevistos, porém mais previsível e mais fácil de testar sem chave de API.
 
 ## O que ficou de fora e por quê
 
+- **LangGraph**: não foi necessário para o MVP; a migração é um próximo passo natural.
+- **Criação de peça a partir de fotos**: a tool `garment_creation` desta versão só aceita `search_item_id`.
+- **Try-on de múltiplas peças / looks completos**: a API responde `unsupported_combination`.
+- **Embeddings, vector DB e busca semântica**: o catálogo tem 30 itens e a busca por token do proxy é suficiente.
+- **Tracing externo e métricas**: foi priorizado log estruturado local com `conversation_id`.
+- **Retries agressivos**: `TOOL_MAX_RETRIES=1` para não estourar o limite de 100 s do turno.
+
 ## Próximos passos
+
+1. Substituir a máquina de estados por LangGraph, mantendo os pipelines atuais como nós.
+2. Avaliar `google/gemini-3.8-flash` como roteador (custo/latência) e comparar qualidade de seleção com `openai/gpt-6-luna`.
+3. Usar tool calling nativo da OpenRouter para cenários imprevistos.
+4. Explorar `text-embedding-3-small` para sinônimos de busca.
+5. Adicionar testes de carga/fault injection com `FAULTS_FILE` no compose de desenvolvimento.
 
 ## Como usei IA
 
-Onde ajudou e onde errou.
+A IA foi usada para gerar a maior parte do código, dos prompts e da suíte de testes a partir da spec. Ela ajudou bastante na leitura rápida do contrato do proxy e na identificação da armadilha de prompt injection no produto `p10`, além de sugerir a separação entre filtro determinístico e escolha semântica.
+
+Onde errou: a primeira versão do `Progress` emitia chunks SSE prontos, enquanto o `app.py` esperava eventos internos com `type` — os testes falharam e a inconsistência foi corrigida. Também apareceram pequenos erros de digitação em prompts (`"Cauchy ambiguidade"`) e uma variável de exceção usada dentro de um gerador assíncrono depois do bloco `except` (corrigido). Isso reforçou a importância de testar o contrato SSE em nível HTTP e não apenas as funções isoladas.
+
+Todo o código foi revisado e pode ser explicado trecho a trecho.
 
 ## Início e fim
 
-- Início:
-- Fim:
+- Início: 2026-11-20 15:23:55 -03:00
+- Fim: 2026-11-20 15:59:23 -03:00
 
 ## Como rodar
+
+```bash
+cp .env.example .env          # preencher OPENROUTER_API_KEY
+docker compose up --build
+# frontend: http://localhost:3000
+# saúde do agente (rede interna): docker compose exec agent python -c "import httpx; print(httpx.get('http://localhost:8000/health').json())"
+```
+
+Variáveis opcionais do agente (via `.env`): `DORIS_MODEL`, `DORIS_ROUTER_MODEL`, `OPENROUTER_BASE_URL`, `AGENT_DB_PATH`, `TOOL_TIMEOUT_S`, `LLM_TIMEOUT_S`, `TOOL_MAX_RETRIES`, `MAX_TURN_S`.
+
+### Usando uma chave que só acessa modelos free
+
+Os padrões em `agent/config.py` continuam sendo `openai/gpt-6-luna` (a chave do desafio dá acesso a eles). Se a sua
+chave OpenRouter só tiver acesso a modelos gratuitos, adicione estas duas linhas ao seu `.env` e reinicie o compose:
+
+```env
+DORIS_MODEL=openrouter/free
+DORIS_ROUTER_MODEL=openrouter/free
+```
+
+`openrouter/free` é o roteador oficial da OpenRouter: escolhe automaticamente um modelo gratuito disponível. Ele aceita
+`stream`, `temperature`, `max_tokens` e `response_format`, que são exatamente os parâmetros usados pelo
+`agent/llm_client.py`. Se preferir fixar um modelo específico, use um id com o sufixo `:free` (por exemplo
+`google/gemma-4-26b-a4b-it:free`); o catálogo free muda com frequência, então o roteador é a opção mais estável.
+
+Atenção aos limites do plano free (a OpenRouter aplica cotas diárias por chave). Se o limite for atingido, o cliente
+recebe `429` e o agente cai nos fallbacks determinísticos descritos acima — o turno termina sem erro, mas com respostas
+menos ricas.
+
+Testes (sem Docker e sem chave de API):
+
+```bash
+pip install -r agent/requirements.txt
+python -m pytest -q agent/tests
+```
+
+Validação local adicional: `docker compose up --build` com os 6 cenários enviados pelo proxy, usando os fallbacks
+determinísticos (sem `OPENROUTER_API_KEY`). Os cards `PRODUCT`/`TRYON_CARD` apareceram, o filtro de `R$300` removeu
+a peça de `R$459`, as cores odiadas foram respeitadas entre conversas, a referência à jaqueta resolveu para `p07`,
+a injeção em `p10` não afetou a resposta e os cumprimentos não chamaram tools.
+
+Depois de configurar a chave (free ou do desafio), rode o smoke test pelo proxy:
+
+```bash
+python agent/tests/manual_smoke.py
+```
+
+Ele imprime, para cada cenário, os cards mostrados, o texto final e as tools chamadas (via `/admin/log`). Para uma
+base limpa, use `docker compose down -v && docker compose up --build -d` antes, pois o histórico/preferências do
+agente ficam no volume `agent-data`.
+
+Depuração de um turno (fora do agente): `GET http://localhost:3000/admin/log?conversation_id=<id>`.
+Limpeza entre cenários: `POST http://localhost:3000/admin/reset`.

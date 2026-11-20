@@ -1,0 +1,161 @@
+# Arquitetura Proposta — Agente da Doris
+
+## 1. Visão geral
+
+```mermaid
+flowchart LR
+  subgraph Proxy["proxy (existente)"]
+    CHAT[/chat SSE\]
+    TOOLS[/tools/*\]
+  end
+  subgraph Agent["agent/ (nosso)"]
+    API[app.py FastAPI]
+    ORC[orchestrator.py]
+    Q[t1.2 ToolsClient httpx]
+    L[t1.5 LLMClient OpenRouter]
+    DB[(conversation_store.py SQLite)]
+    PIP[pipelines/ search · tryon · look_review · smalltalk]
+    SSE[sse.py]
+  end
+  CHAT -->|request OpenAI + metadata| API
+  API --> ORC --> PIP
+  PIP --> Q --> TOOLS
+  PIP --> L --> OR["OpenRouter"]
+  ORC <--> DB
+  API --> SSE --> CHAT --> UI[Frontend]
+  TOOLS -. show_artifact .-> UI
+```
+
+**Decisão:** começar com uma máquina de estados explícita (orientada a eventos), simples de depurar. Se sobrar tempo, migrar para LangGraph mantendo os mesmos módulos — o desafio recomenda, mas não exige.
+
+## 2. Máquina de estados do turno
+
+```mermaid
+stateDiagram-v2
+  [*] --> Parse
+  Parse --> Recall: carregar histórico + preferências
+  Recall --> Route: classificar intenção
+  Route --> Search: recommend
+  Route --> Looks: look_review
+  Route --> Chat: small_talk
+  Route --> Search: dúvida sobre produto (ex.: "tem jaqueta jeans?")
+  Search --> Select: filtrar preço/cor/gênero + LLM escolhe
+  Select --> Garment: garment_creation (paralelo)
+  Garment --> Tryon: tryon (uma peça)
+  Tryon --> Show: show_artifact(TRYON_CARD)
+  Show --> Answer: gerar texto final
+  Looks --> ShowLook: show_artifact(look_id) --> Answer
+  Chat --> Answer
+  Answer --> Persist: salvar turno + preferências extraídas
+  Persist --> [*]: finish_reason + [DONE]
+  Search --> NoResult: busca vazia --> reformular ou responder
+  NoResult --> Answer
+```
+
+## 3. Sequência do cenário 1 (fluxo feliz)
+
+```mermaid
+sequenceDiagram
+  participant F as Frontend
+  participant P as Proxy
+  participant A as Agente
+  participant O as OpenRouter
+  participant T as Tools
+  F->>P: /chat "camisa linho branca até R$300"
+  P->>A: /v1/chat/completions (user, conversation_id, profile, mensagem)
+  A-->>P: feedback "Buscando peças…" (running)
+  A->>T: search_by_text("camisa de linho branca")
+  T-->>A: p01 249,90 / p02 459,00 …
+  A->>A: filtra preço <= 300, cor branca ⇒ p01
+  A-->>P: feedback "Criando a peça…" (running)
+  A->>T: garment_creation(p01)
+  T-->>A: garment_id
+  A-->>P: feedback "Gerando seu try-on…" (running)
+  A->>T: tryon(garment_id)
+  T-->>A: tryon_id, image_url
+  A->>T: show_artifact(TRYON_CARD, tryon_id)
+  A-->>P: feedback "Pronto" (done) + texto em chunks
+  A-->>P: finish_reason=stop + [DONE]
+  P-->>F: SSE com texto + feedback + artifact
+```
+
+## 4. Estrutura de arquivos sugerida
+
+```
+agent/
+├── app.py                    # /health, /v1/chat/completions (T2.4)
+├── config.py                 # PROXY_URL, OPENROUTER_API_KEY, modelos, timeouts (T1.1)
+├── models.py                 # Pydantic: ChatRequest, ToolEnvelope, Intenção (T1.1)
+├── sse.py                    # helpers de streaming (T1.3)
+├── tools_client.py           # httpx assíncrono p/ 7 tools (T1.2)
+├── llm_client.py             # OpenRouter chat + tool calling (T1.5)
+├── conversation_store.py     # SQLite: mensagens (T1.4)
+├── preferences.py            # SQLite: preferências por user (T3.4)
+├── orchestrator.py           # roteador + estado do turno (T2.1, T3.3)
+├── pipelines/
+│   ├── __init__.py
+│   ├── search.py             # busca, filtro, seleção (T2.2)
+│   ├── tryon.py              # garment + tryon + show (T2.3)
+│   ├── look_review.py        # opinião de look (T3.1)
+│   └── smalltalk.py          # resposta direta (T3.2)
+├── prompts/
+│   ├── system.md             # persona + regras + anti-injection (T1.5, T4.1)
+│   └── router.md             # classificação de intenção (T2.1)
+├── tests/
+│   ├── test_sse.py / test_tools_client.py / test_store.py  (T1.6)
+│   └── test_scenarios.py                                  (T4.4)
+├── requirements.txt          # + httpx, openai (opcional), langgraph (opcional), pytest
+├── Dockerfile                # existente; ajustar se precisar de volume/entrypoint
+└── README.md                 # entrega obrigatória (T5.1)
+```
+
+## 5. Modelo de dados
+
+```mermaid
+erDiagram
+  TURN {
+    string conversation_id PK
+    string user_id
+    int seq
+    string role
+    string content
+    json  metadata
+    datetime created_at
+  }
+  PREFERENCE {
+    string user_id PK
+    string key PK
+    string value
+    datetime updated_at
+  }
+  TURN ||--o{ PREFERENCE : "extraída de"
+```
+
+- **Chave de memória de longo prazo:** `user_id` completo (inclui `__sufixo`).
+- **Chave de histórico:** `conversation_id` + sequência.
+- **Estado volátil do turno** (resultados da busca atual, para resolver "a jaqueta"): dicionário em `orchestrator.py` persistido no store de conversa.
+
+## 6. Decisões e trade-offs
+
+| Decisão | Por quê | Trade-off |
+|---|---|---|
+| SQLite em arquivo com volume no compose | Simples, sem serviço extra, sobrevive a restart | Não escala horizontalmente — irrelevante aqui |
+| Filtro determinístico em Python antes do LLM | Evita que o modelo "alucine" preço/cor | Menos flexível para pedidos ambíguos; compensar com prompt |
+| Um LLM para rotear + outro para responder (mesmo modelo) | Custo/latência menores | Duas chamadas; usar `gemini-3.8-flash` no roteador se necessário |
+| Tool calling nativo da OpenAI API via OpenRouter | Padrão do ecossistema, compatível com modelos da lista | Alguns modelos (ex.: `jev-latest`) podem variar; testar e ter fallback por prompt |
+| `show_artifact` sempre antes do texto final | Garante que o card apareça no turno correto | Ordem de eventos precisa ser testada (o proxy drena artefatos no `done`) |
+| Máquina de estados própria em vez de LangGraph | Começar rápido e depurar fácil | Menos "pronto para produção"; migrar se sobrar tempo |
+
+## 7. Orçamento de tempo (turno de 100 s)
+
+| Etapa | Pior caso |
+|---|---|
+| Roteador (LLM small) | ~3 s |
+| Busca | 1 s |
+| Seleção (LLM) | ~5 s |
+| `garment_creation` (paralelo) | 5 s |
+| `tryon` | 12 s |
+| Resposta final (LLM streaming) | ~10 s |
+| **Total estimado** | **~36 s** → folga para retrys e variações |
+
+Regra: **nunca** encadear dois try-ons; usar `asyncio.gather` para criar várias peças; abortar com erro amigável antes de 90 s.

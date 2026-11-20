@@ -1,0 +1,114 @@
+"""Cliente da OpenRouter (API compatível com OpenAI): texto, JSON e streaming."""
+from __future__ import annotations
+
+import json
+from typing import Any, AsyncIterator
+
+import httpx
+
+from config import Settings
+from models import parse_json_object
+
+
+class LLMError(Exception):
+    pass
+
+
+class LLMClient:
+    def __init__(self, settings: Settings, client: httpx.AsyncClient | None = None) -> None:
+        self.settings = settings
+        self._client = client or httpx.AsyncClient(
+            base_url=settings.openrouter_base_url,
+            timeout=httpx.Timeout(settings.llm_timeout_s),
+            headers={
+                "Authorization": f"Bearer {settings.openrouter_api_key}",
+                "Content-Type": "application/json",
+                "HTTP-Referer": "https://github.com/dorisopensource/doris-agent-challenge",
+                "X-Title": "Doris Agent",
+            },
+        )
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+    def _payload(self, system: str, user: Any, *, model: str | None,
+                 temperature: float, max_tokens: int, stream: bool,
+                 json_mode: bool) -> dict[str, Any]:
+        content = user if isinstance(user, list) else [{"type": "text", "text": str(user)}]
+        payload: dict[str, Any] = {
+            "model": model or self.settings.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": content},
+            ],
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": stream,
+        }
+        if json_mode:
+            payload["response_format"] = {"type": "json_object"}
+        return payload
+
+    def _require_key(self) -> None:
+        if not self.settings.openrouter_api_key:
+            raise LLMError("OPENROUTER_API_KEY não configurada")
+
+    async def text(self, system: str, user: Any, *, model: str | None = None,
+                   temperature: float = 0.4, max_tokens: int = 900) -> str:
+        self._require_key()
+        payload = self._payload(system, user, model=model, temperature=temperature,
+                                max_tokens=max_tokens, stream=False, json_mode=False)
+        response = await self._client.post("/chat/completions", json=payload)
+        response.raise_for_status()
+        body = response.json()
+        try:
+            return str(body["choices"][0]["message"]["content"] or "").strip()
+        except (KeyError, IndexError, TypeError) as exc:
+            raise LLMError(f"resposta inesperada da OpenRouter: {body!r}") from exc
+
+    async def json(self, system: str, user: Any, *, model: str | None = None,
+                   temperature: float = 0.1, max_tokens: int = 1200) -> dict[str, Any]:
+        self._require_key()
+        payload = self._payload(system, user, model=model, temperature=temperature,
+                                max_tokens=max_tokens, stream=False, json_mode=True)
+        try:
+            response = await self._client.post("/chat/completions", json=payload)
+            if response.status_code == 400:  # modelo sem response_format
+                payload.pop("response_format", None)
+                response = await self._client.post("/chat/completions", json=payload)
+            response.raise_for_status()
+            body = response.json()
+            raw = str(body["choices"][0]["message"]["content"] or "")
+        except (httpx.HTTPError, KeyError, IndexError, TypeError) as exc:
+            raise LLMError(f"falha ao obter JSON da OpenRouter: {exc}") from exc
+        parsed = parse_json_object(raw)
+        if not parsed:
+            raise LLMError("OpenRouter não retornou um JSON válido")
+        return parsed
+
+    async def stream_text(self, system: str, user: Any, *, model: str | None = None,
+                          temperature: float = 0.4, max_tokens: int = 900) -> AsyncIterator[str]:
+        self._require_key()
+        payload = self._payload(system, user, model=model, temperature=temperature,
+                                max_tokens=max_tokens, stream=True, json_mode=False)
+        try:
+            async with self._client.stream("POST", "/chat/completions", json=payload) as response:
+                response.raise_for_status()
+                async for line in response.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    raw = line[5:].strip()
+                    if raw == "[DONE]":
+                        break
+                    try:
+                        obj = json.loads(raw)
+                        choices = obj.get("choices") or []
+                        delta = choices[0].get("delta") or {}
+                        piece = delta.get("content")
+                        if piece:
+                            yield str(piece)
+                    except (ValueError, IndexError, AttributeError):
+                        continue
+            return
+        except (httpx.HTTPError, ValueError) as exc:
+            raise LLMError(f"falha no streaming da OpenRouter: {exc}") from exc
