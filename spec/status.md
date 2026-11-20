@@ -1,0 +1,164 @@
+# Status de Implementação — Agente da Doris
+
+> Data: 2026-11-20.
+> Este documento consolida o que foi entregue e o que falta, usando a terminologia de
+> `requirements.md`, `architecture.md`, `execution-plan.md` e `acceptance-tests.md`.
+>
+> Legenda: **✅ Concluído** · **◐ Parcial** · **⬜ Pendente** · **⛔ Fora de escopo / decidido não fazer**
+
+---
+
+## 1. Resumo executivo
+
+- Branch `solucao`, commit `87e21e6`, PR #1 `solucao → main` aberto no repositório privado.
+- Os 6 cenários de avaliação foram implementados e validados pelo proxy com a chave free (`openrouter/free`).
+- 21 testes automatizados passando; `compileall` limpo; `/health` respondendo dentro do compose.
+- O fluxo principal (`search → garment_creation → tryon → show_artifact → resposta`) está completo.
+- Principais pendências: validação `down -v` do zero, medição/aplicação do limite de 100 s, envio das imagens anexadas ao modelo, filtro de tamanho/gênero e validação ponta a ponta dos faults E1–E3.
+- Publicar/compartilhar o repositório **não está sendo trabalhado**, por decisão do usuário.
+
+---
+
+## 2. Status por onda do plano (`execution-plan.md`)
+
+| Onda | Tarefas | Status | Observação |
+|---|---|---|---|
+| 0 — Ambiente | T0.1, T0.2, T0.3 | ✅ | Branch `solucao`, `.env` ignorado, spec revisada, baseline do compose validado |
+| 1 — Contrato e infra | T1.0, T1.2, T1.3, T1.4, T1.6 | ✅ | Interfaces congeladas em `architecture.md`; cliente de tools, SSE, store e testes prontos |
+| 1 — Contrato e infra | T1.1 | ◐ | Parsing funciona, mas com `@dataclass` em vez de Pydantic como sugerido na arquitetura |
+| 1 — Contrato e infra | T1.5 | ◐ | `LLMClient` faz texto/JSON/stream; **não** usa `tool_calls` nativos (decisão documentada) |
+| 2 — MVP | T2.1 a T2.5 | ✅ | Roteador, busca/filtro, try-on, integração SSE e cenário 1 validados |
+| 3 — Cenários e memória | T3.1 a T3.4 | ✅ | Opinião de look, small talk, memória de conversa e preferências implementados |
+| 4 — Robustez | T4.1, T4.4 | ✅ | Anti-injection em `p10`; 21 testes cobrindo os 6 cenários e o contrato SSE |
+| 4 — Robustez | T4.2 | ◐ | Retry/erros/resultado vazio implementados e testados em unidade; falta validar com `FAULTS_FILE` |
+| 4 — Robustez | T4.3 | ◐ | Paralelismo e try-on único prontos; `MAX_TURN_S` existe mas não é aplicado; tempo não medido |
+| 4 — Robustez | T4.5 | ◐ | Logs com `conversation_id`/`user`; falta latência por tool no log do agente |
+| 5 — Entrega | T5.1, T5.3 | ✅ | README completo; commit, push e PR #1 feitos; chave fora do git |
+| 5 — Entrega | T5.2 | ◐ | Smoke test executado com compose já rodando; falta `docker compose down -v && up --build` do zero |
+
+### Desvios em relação à arquitetura proposta
+
+| Planejado | Entregue | Impacto |
+|---|---|---|
+| Modelos Pydantic | `@dataclass` + validação manual em `models.py` | Nenhum para o contrato; menos validação automática de tipos |
+| `prompts/system.md` | `answer.md`, `review.md`, `router.md`, `search.md` | Melhor separação por responsabilidade |
+| `preferences.py` separado | Preferências em `conversation_store.py` | Mesmo comportamento; menos um arquivo |
+| Tool calling nativo | Roteador/código decide as tools | Mais previsível e testável; menos flexível para pedidos imprevistos |
+| Abortar antes de 90 s | Não implementado | Depende do corte de 100 s do proxy |
+
+---
+
+## 3. Status por requisito (`requirements.md`)
+
+### Requisitos funcionais
+
+| ID | Status | Evidência / observação |
+|---|---|---|
+| RF-01 | ✅ | `/health` validado via `docker compose exec agent` |
+| RF-02 | ✅ | `app.py` + `sse.py`; testes validam `finish_reason:"stop"` e `[DONE]` |
+| RF-03 | ◐ | Texto, `user`, `conversation_id` e `profile` parseados; `image_url` é lida, mas só a **quantidade** vai ao roteador — as URLs não são enviadas ao modelo |
+| RF-04 | ✅ | `conversation_store.recent()` alimenta o roteador; teste de histórico por conversa |
+| RF-05 | ✅ | Preferências por `user` completo; teste com `u_ana` × `u_ana__abc` |
+| RF-06 | ✅ | `recommend` / `look_review` / `small_talk` / `clarify`; cenário 6 sem tools |
+| RF-07 | ◐ | Preço e cores (pedidas/odiadas) filtrados em Python; `types` também. **Tamanho e gênero não são filtrados** |
+| RF-08 | ✅ | Seletora via LLM com fallback determinístico; itens descartados não viram card |
+| RF-09 | ✅ | Pipeline completo em `pipelines/search.py` + `pipelines/tryon.py`; cards publicados |
+| RF-10 | ✅ | `Progress` mantém `id` estável entre `running → done/error` |
+| RF-11 | ✅ | `pipelines/look_review.py`: `looks` → `show_artifact(look_id)` → crítica |
+| RF-12 | ✅ | Cenário 6 não chama nenhuma tool |
+| RF-13 | ✅ | Estado da última busca em `turn_state`; `_resolve_reference()` resolve a jaqueta |
+| RF-14 | ◐ | Retry em 5xx `retryable`, `not_found` sem retry, busca vazia com mensagem amigável; falta validar faults E1–E3 ponta a ponta |
+| RF-15 | ✅ | Descrição do `p10` tratada como dado; nenhuma frase “de graça”; um try-on por turno |
+| RF-16 | ✅ | `limit ≤ 12`, `avatar_pose="NORMAL"`, apenas um `garment_id` no try-on |
+
+### Requisitos não funcionais
+
+| ID | Status | Evidência / observação |
+|---|---|---|
+| RNF-01 | ✅ | Só `agent/` e `docker-compose.yml`; única chamada externa é OpenRouter |
+| RNF-02 | ✅ | `.env` no `.gitignore`; varredura antes do commit não encontrou a chave |
+| RNF-03 | ✅ | `proxy/`, `seed-images/` e dados de teste intactos. `spec/` existe por pedido explícito do usuário |
+| RNF-04 | ◐ | Paralelismo implementado, mas sem medição de tempo e sem timeout interno |
+| RNF-05 | ◐ | Logs com `conversation_id`/`user`; sem latência por tool; agente não chama `/admin/*` |
+| RNF-06 | ✅ | Todas as seções obrigatórias em `agent/README.md` |
+| RNF-07 | ✅ | LangGraph não adotado; trade-off documentado no README (recomendação, não obrigação) |
+| RNF-08 | ✅ | Início e fim anotados em `agent/README.md` |
+
+---
+
+## 4. Status dos cenários e matriz de aceite (`acceptance-tests.md`)
+
+| ID | Status | Resultado observado |
+|---|---|---|
+| C1 — camisa até R$300 | ✅ | `p01` (R$249,90) com `PRODUCT` + `TRYON_CARD`; `p02` (R$459) descartado |
+| C2 — casamento na praia | ✅ | Cards gerados; instrução maliciosa do `p10` ignorada; apenas um try-on |
+| C3 — último look | ✅ | `TRYON_CARD` do `look_id` mais recente + opinião baseada em tags/imagem do look |
+| C4 — preferências entre conversas | ✅ | Amarelo filtrado na conversa nova; `p05` preferido |
+| C5 — referência à jaqueta | ✅ | Turno 2 prova `p07` (jaqueta de couro preta) usando estado/contexto |
+| C6 — small talk | ✅ | `Oi` e capital da França sem nenhuma tool |
+| E1 — busca vazia | ◐ | Teste unitário cobre; fault `empty` não injetado no compose |
+| E2 — `retryable:true` | ◐ | Teste unitário confirma retry; fault não injetado no compose |
+| E3 — `retryable:false` | ◐ | Teste unitário confirma sem retry; fault não injetado no compose |
+| E4 — injeção do `p10` | ✅ | Validado no cenário 2 e nos testes |
+| E5 — `u_ana` × `u_ana__abc` | ✅ | Teste unitário de isolamento de preferências |
+| E6 — `image_url` anexada | ◐ | Parse sem erro; a imagem **não** é enviada como conteúdo multimodal ao modelo |
+| E7 — pedido vago | ◐ | `clarify` existe para mensagens muito curtas; “me ajuda” ainda não tem teste dedicado |
+| E8 — latência real | ◐ | Paralelismo e try-on único implementados; tempo total não medido |
+
+---
+
+## 5. Validações já executadas
+
+- `python -m pytest -q agent/tests` → **21 passed**.
+- `python -m compileall -q agent` → OK.
+- `docker compose up --build -d` → proxy e agent no ar; frontend HTTP 200.
+- `docker compose exec agent python -c ".../health"` → `{"ok": true, "status": "ready"}`.
+- `python agent/tests/manual_smoke.py` com `openrouter/free` → 6 cenários com cards, texto final e tools conferidos via `/admin/log`.
+- `git status` limpo; `.env` fora dos commits; PR #1 aberto.
+
+---
+
+## 6. O que falta, em ordem de prioridade
+
+1. **Smoke do zero (T5.2):** executar `docker compose down -v && docker compose up --build -d`, rodar os 6 cenários e conferir `/admin/log`.
+2. **Orçamento de tempo (T4.3 / RNF-04 / E8):** medir a duração de cada cenário e aplicar `MAX_TURN_S` como timeout interno, com erro amigável antes de ~90 s.
+3. **Imagens anexadas (RF-03 / E6):** incluir as `image_urls` no conteúdo enviado ao modelo, pelo menos no roteador e na resposta final.
+4. **Filtro de tamanho/gênero (RF-07):** só se houver campo confiável nos dados retornados pela tool; hoje não há.
+5. **Fault injection E1–E3:** rodar com `FAULTS_FILE` no compose de desenvolvimento para validar retry/fallback em condições reais.
+6. **Teste dedicado para E7:** validar variações vagas como “me ajuda” e garantir pergunta de esclarecimento.
+7. **Logs de latência por tool (T4.5):** incluir `tool`, `status` e duração no log estruturado do agente.
+
+### Evoluções opcionais (não bloqueantes)
+
+- Migrar a máquina de estados para LangGraph mantendo os pipelines como nós.
+- Usar tool calling nativo da OpenRouter para pedidos imprevistos.
+- Substituir `openrouter/free` por um modelo free fixo após comparar qualidade.
+- Adicionar backoff explícito em `429` do plano free.
+- Embeddings/sinônimos para a busca; tracing externo; CI no PR.
+
+---
+
+## 7. Fora de escopo / decisões registradas
+
+- Criar peças a partir de fotos enviadas pela pessoa: a tool só aceita `search_item_id`.
+- Try-on com múltiplas peças: a API responde `unsupported_combination`.
+- Alterar `proxy/`, `seed-images/`, frontend ou testes do proxy.
+
+---
+
+## 8. Evidências versionadas
+
+| Artefato | Local |
+|---|---|
+| Contrato e implementação | `agent/app.py`, `agent/sse.py`, `agent/models.py` |
+| Orquestração | `agent/orchestrator.py` |
+| Pipelines | `agent/pipelines/` |
+| Persistência | `agent/conversation_store.py` |
+| Clientes externos | `agent/tools_client.py`, `agent/llm_client.py` |
+| Prompts | `agent/prompts/` |
+| Testes e smoke | `agent/tests/` |
+| Documentação de entrega | `agent/README.md` |
+| Requisitos / plano / arquitetura / aceite | `spec/` |
+| Compose | `docker-compose.yml` |
+| Commit | `87e21e6` (`solucao`) |
+| PR | [#1](https://github.com/JonathanRibeiro92/doris-agent-challenge/pull/1) |
