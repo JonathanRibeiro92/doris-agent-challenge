@@ -6,13 +6,46 @@ Implementação do agente no escopo permitido (`agent/` + serviço `agent` no `d
 
 O agente é um serviço FastAPI que fala o contrato OpenAI Chat Completions em streaming, com as extensões da Doris (`metadata` na requisição, campo `doris` para feedback e `show_artifact` para cards).
 
+```mermaid
+flowchart LR
+    UI[Frontend]
+
+    subgraph Proxy["proxy (existente)"]
+        CHAT["/chat · SSE"]
+        TOOLS["/tools/*"]
+    end
+
+    subgraph Agente["agent"]
+        API["app.py<br/>contrato OpenAI + SSE"]
+        ORC["orchestrator.py<br/>estado do turno + persistência"]
+        GRAPH["graph.py<br/>StateGraph · LangGraph"]
+        PIP["pipelines/<br/>search · tryon · review · smalltalk"]
+        TC["tools_client.py<br/>httpx + retry de 5xx"]
+        LLM["llm_client.py<br/>tool calling + stream"]
+        DB[("conversation_store.py<br/>SQLite")]
+    end
+
+    OR[OpenRouter]
+
+    UI -->|POST /chat| CHAT
+    CHAT -->|request OpenAI + metadata| API
+    API -->|eventos internos| ORC
+    ORC -->|ctx + Progress| GRAPH
+    GRAPH --> PIP
+    PIP --> TC
+    PIP --> LLM
+    GRAPH -->|nós route e answer| LLM
+    TC -->|tools do proxy| TOOLS
+    LLM -->|única chamada externa| OR
+    ORC <-->|histórico, preferências, estado e meta do turno| DB
+    GRAPH -. "eventos custom: feedback/texto" .-> ORC
+    ORC -->|"chunks SSE + [DONE]"| API
+    API -->|SSE| CHAT
+    CHAT --> UI
+    TOOLS -. "show_artifact (cards)" .-> UI
 ```
-frontend ─▶ proxy /chat ─▶ app.py ─▶ orchestrator.py ─▶ graph.py (LangGraph) ─▶ pipelines/ ─▶ tools_client.py ─▶ proxy /tools/*
-                                          │                       │
-                                          │                       ├─▶ llm_client.py ─▶ OpenRouter
-                                          │                       └─▶ conversation_store.py (SQLite)
-                                          └─▶ SSE (eventos internos → chunks OpenAI)
-```
+
+O agente não chama `/admin/*` nem `/conversations/*` no proxy; a única chamada externa é para a OpenRouter. Toda a memória entre turnos fica no SQLite do próprio agente.
 
 Fluxo de um turno:
 
@@ -25,6 +58,28 @@ Fluxo de um turno:
 7. O nó `answer` transmite a resposta final token a token via `stream_text` da OpenRouter, com fallback para texto único; o nó `finalize` fecha o grafo.
 
 Eventos internos (`{"type": "feedback"|"text"|"error"}`) saem dos nós pelo canal `custom` do LangGraph e são convertidos pelo `app.py` para chunks SSE. O `Progress` vive no estado do grafo e mantém o mesmo `id` entre `running` e `done/error`, como o frontend espera.
+
+### Grafo do turno
+
+O desenho abaixo é o `StateGraph` compilado em `graph.py`. Cada nó embrulha um pipeline existente; as arestas condicionais são as decisões que antes viviam no `if/else` do `orchestrator.py`.
+
+```mermaid
+flowchart TD
+    START([START]) --> route["route · classifica a intenção"]
+    route -->|recommend| search["search · pipelines/search.py"]
+    route -->|look_review| review["review · pipelines/look_review.py"]
+    route -->|small_talk / clarify| small_talk["small_talk · pipelines/smalltalk.py"]
+
+    search -->|há produtos| tryon["tryon · pipelines/tryon.py"]
+    search -->|busca vazia| finalize
+    tryon --> answer["answer · stream final"]
+    answer --> finalize["finalize · outcome=done"]
+    review --> finalize
+    small_talk --> finalize
+    finalize --> END([END])
+```
+
+O `orchestrator.py` fica fora do grafo: ele monta o estado inicial, executa o grafo, repassa os eventos `custom` como SSE e grava `outcome`, `duration_ms` e `timings` no SQLite.
 
 Estrutura:
 
@@ -93,7 +148,7 @@ Na rodada final, a IA classificou "me sugere algo pra um jantar" como pedido vag
 ## Horário de início e de fim
 
 - Início: 2026-11-20 15:23:55 -03:00
-- Fim: 2026-11-20 18:13:28 -03:00
+- Fim: 2026-11-20 18:18:05 -03:00
 
 ## Como rodar
 
