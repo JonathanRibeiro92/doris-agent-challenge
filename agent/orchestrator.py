@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import time
 from typing import Any, AsyncIterator
@@ -23,6 +24,13 @@ from tools_client import ToolsClient
 def _norm(text: str) -> str:
     import unicodedata
     return unicodedata.normalize("NFKD", str(text or "").lower()).encode("ascii", "ignore").decode()
+
+
+def _ms(started: float) -> int:
+    return int((time.monotonic() - started) * 1000)
+
+
+log = logging.getLogger("doris.orchestrator")
 
 
 class AgentRuntime:
@@ -240,6 +248,9 @@ class AgentRuntime:
     # ── turno ────────────────────────────────────────────────────────────────
     async def handle(self, req: ChatRequest) -> AsyncIterator[dict[str, Any]]:
         started = time.monotonic()
+        deadline = started + self.settings.max_turn_s
+        timings: dict[str, int] = {}
+        intent = "unknown"
         ctx = TurnContext(
             request=req,
             history=self.store.recent(req.conversation_id),
@@ -249,60 +260,94 @@ class AgentRuntime:
         self.store.append_turn(req.conversation_id, req.user, "user", req.message.text,
                                {"images": len(req.message.image_urls)})
 
-        try:
-            yield progress.start("route", "Entendendo seu pedido…")
-            ctx.route = await self._route(ctx)
-            yield progress.update("route", "Entendido")
-
-            if ctx.route.preferences:
-                self.store.save_preferences(req.user, ctx.route.preferences)
-                ctx.preferences.update({k: v for k, v in ctx.route.preferences.items() if v})
-
-            intent = ctx.route.intent
-            streamed = False
-            if intent in {"small_talk", "clarify"}:
-                ctx.answer_parts.append(await smalltalk.run(self.llm, self.settings, ctx))
-            elif intent == "look_review":
-                async for event in look_review.run(self.llm, self.tools, self.settings, ctx, progress):
-                    yield event
-            else:
-                previous = (self.store.get_state(req.conversation_id).get("products") or [])
-                resolved = self._resolve_reference(req.message.text, previous) if ctx.route.uses_context else None
-                if resolved:
-                    ctx.products = [resolved]
-                    yield progress.start("search", "Usando a peça que mostrei antes…")
-                    yield progress.update("search", "Peça localizada")
-                else:
-                    async for event in search_pipeline.run(
-                            self.llm, self.tools, self.settings, ctx, progress):
-                        yield event
-
-                if not ctx.products:
-                    ctx.answer_parts.append(
-                        "Não encontrei peças com essas características no catálogo. "
-                        "Posso tentar uma busca mais ampla se você quiser.")
-                else:
-                    if not resolved:
-                        self.store.save_state(req.conversation_id, {"products": ctx.products})
-                    async for event in tryon_pipeline.run(self.tools, ctx, progress):
-                        yield event
-                    async for piece in self._final_answer(ctx):
-                        streamed = True
-                        yield {"type": "text", "delta": piece}
-
-            if not streamed:
-                for part in ctx.answer_parts:
-                    if part:
-                        yield {"type": "text", "delta": part}
-
-            self.store.append_turn(
-                req.conversation_id, req.user, "assistant", "".join(ctx.answer_parts),
-                {"intent": intent, "products": [p.get("search_item_id") for p in ctx.products],
-                 "tryon_id": (ctx.tryon or {}).get("tryon_id"),
-                 "duration_ms": int((time.monotonic() - started) * 1000)},
+        def record_turn(outcome: str, text: str, meta: dict[str, Any] | None = None) -> None:
+            payload = {
+                "intent": intent,
+                "outcome": outcome,
+                "products": [p.get("search_item_id") for p in ctx.products],
+                "tryon_id": (ctx.tryon or {}).get("tryon_id"),
+                "duration_ms": _ms(started),
+                "timings": timings,
+            }
+            if meta:
+                payload.update(meta)
+            self.store.append_turn(req.conversation_id, req.user, "assistant", text, payload)
+            log.info(
+                "turno encerrado conversation_id=%s user=%s intent=%s outcome=%s duration_ms=%d timings=%s",
+                req.conversation_id, req.user, intent, outcome, payload["duration_ms"], timings,
             )
+
+        try:
+            async with asyncio.timeout_at(deadline):
+                stage = time.monotonic()
+                yield progress.start("route", "Entendendo seu pedido…")
+                ctx.route = await self._route(ctx)
+                timings["route_ms"] = _ms(stage)
+                yield progress.update("route", "Entendido")
+
+                if ctx.route.preferences:
+                    self.store.save_preferences(req.user, ctx.route.preferences)
+                    ctx.preferences.update({k: v for k, v in ctx.route.preferences.items() if v})
+
+                intent = ctx.route.intent
+                streamed = False
+                stage = time.monotonic()
+                if intent in {"small_talk", "clarify"}:
+                    ctx.answer_parts.append(await smalltalk.run(self.llm, self.settings, ctx))
+                    timings["answer_ms"] = _ms(stage)
+                elif intent == "look_review":
+                    async for event in look_review.run(self.llm, self.tools, self.settings, ctx, progress):
+                        yield event
+                    timings["review_ms"] = _ms(stage)
+                else:
+                    previous = (self.store.get_state(req.conversation_id).get("products") or [])
+                    resolved = self._resolve_reference(req.message.text, previous) if ctx.route.uses_context else None
+                    if resolved:
+                        ctx.products = [resolved]
+                        yield progress.start("search", "Usando a peça que mostrei antes…")
+                        yield progress.update("search", "Peça localizada")
+                    else:
+                        async for event in search_pipeline.run(
+                                self.llm, self.tools, self.settings, ctx, progress):
+                            yield event
+                    timings["search_ms"] = _ms(stage)
+
+                    if not ctx.products:
+                        ctx.answer_parts.append(
+                            "Não encontrei peças com essas características no catálogo. "
+                            "Posso tentar uma busca mais ampla se você quiser.")
+                    else:
+                        if not resolved:
+                            self.store.save_state(req.conversation_id, {"products": ctx.products})
+                        stage = time.monotonic()
+                        async for event in tryon_pipeline.run(self.tools, ctx, progress):
+                            yield event
+                        timings["tryon_ms"] = _ms(stage)
+                        stage = time.monotonic()
+                        async for piece in self._final_answer(ctx):
+                            streamed = True
+                            yield {"type": "text", "delta": piece}
+                        timings["answer_ms"] = _ms(stage)
+
+                if not streamed:
+                    for part in ctx.answer_parts:
+                        if part:
+                            yield {"type": "text", "delta": part}
+
+                record_turn("done", "".join(ctx.answer_parts))
         except asyncio.CancelledError:
             raise
+        except TimeoutError:
+            message = ("Não consegui concluir dentro do limite de tempo. "
+                       "Tente um pedido mais curto ou tente novamente em instantes.")
+            log.warning("turno excedeu MAX_TURN_S=%.0fs conversation_id=%s timings=%s",
+                        self.settings.max_turn_s, req.conversation_id, timings)
+            ctx.answer_parts.append(message)
+            yield progress.fail("timeout", "Tempo esgotado")
+            yield {"type": "error", "message": message}
+            record_turn("timeout", message)
         except Exception as exc:  # noqa: BLE001 — nunca deixa o turno sem desfecho
+            message = str(exc)[:300] or "erro no agente"
             yield progress.fail("erro", "Ocorreu um problema")
-            yield {"type": "error", "message": str(exc)[:300] or "erro no agente"}
+            yield {"type": "error", "message": message}
+            record_turn("error", message)

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import time
 from typing import Any
 
 import httpx
@@ -9,6 +11,12 @@ from pydantic import ValidationError
 
 from config import Settings
 from models import ToolEnvelope
+
+log = logging.getLogger("doris.tools")
+
+
+def _ms(started: float) -> int:
+    return int((time.monotonic() - started) * 1000)
 
 
 class ToolError(Exception):
@@ -36,10 +44,13 @@ class ToolsClient:
         body = {"conversation_id": conversation_id, **payload}
         last_error: ToolError | None = None
         for attempt in range(self.settings.max_retries + 1):
+            started = time.monotonic()
             try:
                 response = await self._client.post(f"/tools/{tool}", json=body)
             except httpx.HTTPError as exc:
                 last_error = ToolError(f"falha de rede ao chamar {tool}: {exc}", "network", 0, True)
+                log.warning("tool=%s status=network attempt=%d duration_ms=%d error=%s",
+                            tool, attempt + 1, _ms(started), str(exc)[:200])
             else:
                 try:
                     data = response.json()
@@ -55,6 +66,8 @@ class ToolsClient:
                                "retryable": False},
                     )
                 if envelope.ok:
+                    log.info("tool=%s status=ok attempt=%d duration_ms=%d",
+                             tool, attempt + 1, _ms(started))
                     return envelope.data or {}
                 error = envelope.error
                 last_error = ToolError(
@@ -63,6 +76,9 @@ class ToolsClient:
                     response.status_code,
                     bool(error.retryable) if error else False,
                 )
+                log.warning("tool=%s status=error code=%s attempt=%d duration_ms=%d message=%s",
+                            tool, last_error.code, attempt + 1, _ms(started),
+                            last_error.message[:200])
                 if response.status_code < 500 or not last_error.retryable:
                     raise last_error
             if attempt < self.settings.max_retries:

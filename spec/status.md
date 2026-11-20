@@ -12,9 +12,9 @@
 
 - Branch `solucao`, PR #1 `solucao → main` aberto no repositório privado.
 - Os 6 cenários de avaliação foram implementados e validados pelo proxy com a chave free (`openrouter/free`).
-- 35 testes automatizados passando; `compileall` limpo; `/health` respondendo dentro do compose.
+- 38 testes automatizados passando; `compileall` limpo; `/health` respondendo dentro do compose.
 - O fluxo principal (`search → garment_creation → tryon → show_artifact → resposta`) está completo.
-- Principais pendências: validação `down -v` do zero, medição/aplicação do limite de 100 s, filtro de tamanho/gênero e validação ponta a ponta dos faults E1–E3.
+- Principais pendências: validação `down -v` do zero, filtro de tamanho/gênero e validação ponta a ponta dos faults E1–E3.
 - Publicar/compartilhar o repositório **não está sendo trabalhado**, por decisão do usuário.
 
 ---
@@ -29,10 +29,10 @@
 | 1 — Contrato e infra | T1.5 | ✅ | `LLMClient.call_tools()` envia definições e interpreta `tool_calls`; fallback para JSON/regras |
 | 2 — MVP | T2.1 a T2.5 | ✅ | Roteador, busca/filtro, try-on, integração SSE e cenário 1 validados |
 | 3 — Cenários e memória | T3.1 a T3.4 | ✅ | Opinião de look, small talk, memória de conversa e preferências implementados |
-| 4 — Robustez | T4.1, T4.4 | ✅ | Anti-injection em `p10`; 35 testes cobrindo os 6 cenários, o contrato SSE, os modelos Pydantic, imagens e tool calling |
+| 4 — Robustez | T4.1, T4.4 | ✅ | Anti-injection em `p10`; 38 testes cobrindo os 6 cenários, o contrato SSE, os modelos Pydantic, imagens, tool calling e timeout |
 | 4 — Robustez | T4.2 | ◐ | Retry/erros/resultado vazio implementados e testados em unidade; falta validar com `FAULTS_FILE` |
-| 4 — Robustez | T4.3 | ◐ | Paralelismo e try-on único prontos; `MAX_TURN_S` existe mas não é aplicado; tempo não medido |
-| 4 — Robustez | T4.5 | ◐ | Logs com `conversation_id`/`user`; falta latência por tool no log do agente |
+| 4 — Robustez | T4.3 | ✅ | `asyncio.timeout_at(MAX_TURN_S)` aborta o turno com erro amigável; duração total e por etapa no `meta`/log |
+| 4 — Robustez | T4.5 | ✅ | Log estruturado com `conversation_id`, `user`, `intent`, `outcome`, `duration_ms` e latência por tool |
 | 5 — Entrega | T5.1, T5.3 | ✅ | README completo; commit, push e PR #1 feitos; chave fora do git |
 | 5 — Entrega | T5.2 | ◐ | Smoke test executado com compose já rodando; falta `docker compose down -v && up --build` do zero |
 
@@ -44,7 +44,7 @@
 | `prompts/system.md` | `answer.md`, `review.md`, `router.md`, `search.md` | Melhor separação por responsabilidade |
 | `preferences.py` separado | Preferências em `conversation_store.py` | Mesmo comportamento; menos um arquivo |
 | Tool calling nativo | `call_tools()` escolhe a intenção; execução continua nos pipelines | Modelo ganha flexibilidade sem abrir mão dos filtros, da ordem dos artefatos e do try-on único |
-| Abortar antes de 90 s | Não implementado | Depende do corte de 100 s do proxy |
+| Abortar antes de 90 s | `MAX_TURN_S=92` aplicado no agente | Erro amigável antes do corte de 100 s do proxy; `meta.outcome=timeout` |
 
 ---
 
@@ -78,8 +78,8 @@
 | RNF-01 | ✅ | Só `agent/` e `docker-compose.yml`; única chamada externa é OpenRouter |
 | RNF-02 | ✅ | `.env` no `.gitignore`; varredura antes do commit não encontrou a chave |
 | RNF-03 | ✅ | `proxy/`, `seed-images/` e dados de teste intactos. `spec/` existe por pedido explícito do usuário |
-| RNF-04 | ◐ | Paralelismo implementado, mas sem medição de tempo e sem timeout interno |
-| RNF-05 | ◐ | Logs com `conversation_id`/`user`; sem latência por tool; agente não chama `/admin/*` |
+| RNF-04 | ✅ | Paralelismo, try-on único, `MAX_TURN_S` aplicado e duração medida por etapa (`route_ms`, `search_ms`, `tryon_ms`, `answer_ms`) |
+| RNF-05 | ✅ | Log estruturado com `conversation_id`, `user`, `tool`, `status` e duração; agente não chama `/admin/*` |
 | RNF-06 | ✅ | Todas as seções obrigatórias em `agent/README.md` |
 | RNF-07 | ✅ | LangGraph não adotado; trade-off documentado no README (recomendação, não obrigação) |
 | RNF-08 | ✅ | Início e fim anotados em `agent/README.md` |
@@ -103,13 +103,13 @@
 | E5 — `u_ana` × `u_ana__abc` | ✅ | Teste unitário de isolamento de preferências |
 | E6 — `image_url` anexada | ✅ | Teste de ponta a ponta confirma as imagens no roteador, na seletora e na resposta final, além do teste unitário de `user_content` |
 | E7 — pedido vago | ◐ | `clarify` existe para mensagens muito curtas; “me ajuda” ainda não tem teste dedicado |
-| E8 — latência real | ◐ | Paralelismo e try-on único implementados; tempo total não medido |
+| E8 — latência real | ✅ | Paralelismo e try-on único; tempo total e por etapa gravados no `meta` do turno e no log; timeout testado |
 
 ---
 
 ## 5. Validações já executadas
 
-- `python -m pytest -q agent/tests` → **35 passed**.
+- `python -m pytest -q agent/tests` → **38 passed**.
 - `python -m compileall -q agent` → OK.
 - `docker compose up --build -d` → proxy e agent no ar; frontend HTTP 200.
 - `docker compose exec agent python -c ".../health"` → `{"ok": true, "status": "ready"}`.
@@ -117,6 +117,9 @@
 - Testes específicos de imagem: `user_content` filtra URLs inválidas/limita a 4, e o teste de cenário confirma que as imagens chegam ao roteador, à seletora e à resposta final.
 - Smoke real via proxy com `data:image/jpeg;base64,...`: turno `outcome=done`, tools chamadas normalmente e a resposta final citou "Vi a referência que você enviou".
 - Chamada real à OpenRouter com `ROUTER_TOOLS` (`openrouter/free`) retornou `tool_calls` interpretável: `recommend` com `queries`, `colors`, `max_price` e `types`.
+- Testes de tempo: turno normal grava `outcome=done` + `timings` (rota, busca, try-on, resposta); `MAX_TURN_S=0,01` com LLM lento gera feedback `Tempo esgotado`, erro amigável e `outcome=timeout`.
+- Log das tools passou a incluir `tool`, `status`, `attempt` e `duration_ms`; teste unitário verifica o registro.
+- Turno real via proxy (`timing-check-1`): agente gravou `outcome=done`, `duration_ms=848`, `timings={route_ms: 842, answer_ms: 0}` no SQLite e no log estruturado.
 - `git status` limpo; `.env` fora dos commits; PR #1 aberto.
 
 ---
@@ -124,16 +127,13 @@
 ## 6. O que falta, em ordem de prioridade
 
 1. **Smoke do zero (T5.2):** executar `docker compose down -v && docker compose up --build -d`, rodar os 6 cenários e conferir `/admin/log`.
-2. **Orçamento de tempo (T4.3 / RNF-04 / E8):** medir a duração de cada cenário e aplicar `MAX_TURN_S` como timeout interno, com erro amigável antes de ~90 s.
-3. **Filtro de tamanho/gênero (RF-07):** só se houver campo confiável nos dados retornados pela tool; hoje não há.
-4. **Fault injection E1–E3:** rodar com `FAULTS_FILE` no compose de desenvolvimento para validar retry/fallback em condições reais.
-5. **Teste dedicado para E7:** validar variações vagas como “me ajuda” e garantir pergunta de esclarecimento.
-6. **Logs de latência por tool (T4.5):** incluir `tool`, `status` e duração no log estruturado do agente.
+2. **Filtro de tamanho/gênero (RF-07):** só se houver campo confiável nos dados retornados pela tool; hoje não há.
+3. **Fault injection E1–E3:** rodar com `FAULTS_FILE` no compose de desenvolvimento para validar retry/fallback em condições reais.
+4. **Teste dedicado para E7:** validar variações vagas como “me ajuda” e garantir pergunta de esclarecimento.
 
 ### Evoluções opcionais (não bloqueantes)
 
 - Migrar a máquina de estados para LangGraph mantendo os pipelines como nós.
-- Usar tool calling nativo da OpenRouter para pedidos imprevistos.
 - Substituir `openrouter/free` por um modelo free fixo após comparar qualidade.
 - Adicionar backoff explícito em `429` do plano free.
 - Embeddings/sinônimos para a busca; tracing externo; CI no PR.

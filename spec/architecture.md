@@ -161,3 +161,5 @@ erDiagram
 | **Total estimado** | **~36 s** → folga para retrys e variações |
 
 Regra: **nunca** encadear dois try-ons; usar `asyncio.gather` para criar várias peças; abortar com erro amigável antes de 90 s.
+
+Implementado em `orchestrator.py`: `asyncio.timeout_at(started + MAX_TURN_S)` envolve o turno inteiro. O `meta` do turno e o log registram `outcome` (`done`/`timeout`/`error`), `duration_ms` e `timings` por etapa. Em paralelo, `tools_client.py` registra `tool`, `status`, `attempt` e `duration_ms` a cada chamada. O padrão de `MAX_TURN_S` é 92 s, abaixo do corte de 100 s do proxy.

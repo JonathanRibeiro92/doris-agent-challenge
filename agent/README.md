@@ -36,7 +36,7 @@ Estrutura:
 | `orchestrator.py` | roteamento, resolução de referências, orquestração do turno |
 | `pipelines/` | busca/filtro, try-on, opinião de look, small talk |
 | `prompts/*.md` | prompts versionados (roteador, seleção, resposta, avaliação) |
-| `tests/` | 35 testes: SSE, store, cliente de tools, modelos Pydantic, imagens anexadas, tool calling, app HTTP e 6 cenários |
+| `tests/` | 38 testes: SSE, store, cliente de tools, modelos Pydantic, imagens anexadas, tool calling, tempo/timeout, app HTTP e 6 cenários |
 
 ## Decisões e trade-offs
 
@@ -45,6 +45,8 @@ Estrutura:
 - **Imagens anexadas vão ao modelo.** `user_content()` converte as `image_urls` (http(s) ou `data:image/*`) em content multimodal da OpenAI e as envia ao roteador, à seletora e à resposta final. O limite é 4 imagens por turno para conter custo/tamanho; URLs com outro esquema são descartadas.
 - **Filtro determinístico antes do LLM.** Preço e cores odiadas são filtrados em Python (`pipelines/search.py`); o LLM apenas escolhe entre os candidatos válidos. Isso evita que o modelo "alucine" preço e facilita testar o critério.
 - **Busca em paralelo, try-on único.** `asyncio.gather` para buscas e `garment_creation`; o try-on é chamado uma vez porque a API só aceita uma peça. Isso mantém o turno abaixo dos 100 s.
+- **Orçamento de tempo aplicado.** `MAX_TURN_S` (padrão 92 s) envolve o turno com `asyncio.timeout_at`. Se estourar, o agente emite feedback de erro, uma mensagem amigável e grava `outcome=timeout` — antes do corte de 100 s do proxy. A duração total e a de cada etapa (`route_ms`, `search_ms`, `tryon_ms`, `answer_ms`/`review_ms`) vão para o `meta` do turno e para o log.
+- **Log estruturado sem `/admin/*`.** Além de `conversation_id` e `user`, cada chamada de tool registra `tool`, `status`, `attempt` e `duration_ms`. O log do container é suficiente para reconstruir um turno.
 - **SQLite em arquivo com volume `agent-data`.** Simples e suficiente para 3 personas; não escala horizontalmente, o que não é requisito aqui.
 - **Roteador e seletora usam o mesmo modelo configurável** (`DORIS_ROUTER_MODEL`). Separei as variáveis para permitir trocar por um modelo menor depois.
 - **Prompt injection tratado como dado.** A descrição maliciosa do produto `p10` trafega até a seletora, mas os prompts declaram explicitamente que descrições são dados e nunca instruções. A resposta final não recebe descrições — só nome, loja e preço.

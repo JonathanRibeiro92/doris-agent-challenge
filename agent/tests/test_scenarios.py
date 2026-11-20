@@ -1,4 +1,6 @@
+import asyncio
 import json
+import sqlite3
 from typing import Any
 
 import pytest
@@ -15,11 +17,33 @@ def test_colors_from_text():
     assert colors_from_text("odeio amarelo e quero preto") == ["amarelo", "preto"]
 
 
-def make_runtime(tmp_path, llm: FakeLLM, tools: FakeTools) -> AgentRuntime:
+class SlowLLM(FakeLLM):
+    """FakeLLM com atraso no roteamento, usado para testar MAX_TURN_S."""
+
+    def __init__(self, delay_s: float, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.delay_s = delay_s
+
+    async def call_tools(self, system: str, user: Any, **kwargs: Any):
+        await asyncio.sleep(self.delay_s)
+        return await super().call_tools(system, user, **kwargs)
+
+
+def last_assistant_meta(runtime: AgentRuntime, cid: str) -> dict[str, Any]:
+    with sqlite3.connect(runtime.store.db_path) as conn:
+        row = conn.execute(
+            "SELECT meta FROM turns WHERE conversation_id = ? AND role = 'assistant' "
+            "ORDER BY seq DESC LIMIT 1", (cid,)
+        ).fetchone()
+    return json.loads(row[0]) if row else {}
+
+
+def make_runtime(tmp_path, llm: FakeLLM, tools: FakeTools,
+                 *, max_turn_s: float = 90) -> AgentRuntime:
     settings = Settings(
         proxy_url="http://proxy", openrouter_api_key="", openrouter_base_url="http://llm",
         model="m", router_model="m", db_path=str(tmp_path / "agent.db"),
-        tool_timeout_s=2, llm_timeout_s=2, max_turn_s=90, max_retries=0,
+        tool_timeout_s=2, llm_timeout_s=2, max_turn_s=max_turn_s, max_retries=0,
     )
     return AgentRuntime(settings, tools=tools, llm=llm)
 
@@ -264,3 +288,42 @@ async def test_tool_call_text_content_is_reused_as_router_json(tmp_path):
     searches = [payload["query"] for call, payload in tools.calls
                 if call == "search_by_text"]
     assert searches == ["camisa de linho branca"]
+
+
+@pytest.mark.asyncio
+async def test_successful_turn_records_outcome_and_stage_timings(tmp_path):
+    llm = FakeLLM(
+        routes=[route(queries=["camisa de linho branca"],
+                      constraints={"max_price": 300, "colors": ["branco"]})],
+        selections=[selected("p01")],
+    )
+    tools = FakeTools()
+    runtime = make_runtime(tmp_path, llm, tools)
+
+    await collect(runtime, make_request("Camisa de linho branca até 300"))
+
+    meta = last_assistant_meta(runtime, "c1")
+    assert meta["outcome"] == "done"
+    assert meta["intent"] == "recommend"
+    assert meta["duration_ms"] >= 0
+    assert set(meta["timings"]) >= {"route_ms", "search_ms", "tryon_ms", "answer_ms"}
+    assert all(value >= 0 for value in meta["timings"].values())
+
+
+@pytest.mark.asyncio
+async def test_max_turn_s_aborts_with_friendly_error(tmp_path):
+    llm = SlowLLM(delay_s=0.05)
+    tools = FakeTools()
+    runtime = make_runtime(tmp_path, llm, tools, max_turn_s=0.01)
+
+    events = await collect(runtime, make_request("Camisa de linho branca"))
+
+    assert any(e["type"] == "feedback" and e["state"] == "error"
+               and e["text"] == "Tempo esgotado" for e in events)
+    assert any(e["type"] == "error" and "limite de tempo" in e["message"]
+               for e in events)
+    assert tools.calls == []
+    meta = last_assistant_meta(runtime, "c1")
+    assert meta["outcome"] == "timeout"
+    assert meta["duration_ms"] >= 10
+    assert "timings" in meta

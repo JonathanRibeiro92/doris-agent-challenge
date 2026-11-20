@@ -1,3 +1,5 @@
+import logging
+
 import httpx
 import pytest
 
@@ -58,4 +60,21 @@ async def test_retryable_error_retries():
     result = await client.garment("c1", "p01")
     assert result["garment_id"] == "g1"
     assert len(calls) == 2
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_call_logs_tool_status_and_duration(caplog):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"ok": True, "data": {"avatar_id": "a1"}})
+
+    client = ToolsClient(settings(), httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                                       base_url="http://proxy"))
+    with caplog.at_level(logging.INFO, logger="doris.tools"):
+        await client.avatar("c1")
+
+    record = next(r for r in caplog.records if r.name == "doris.tools")
+    assert "tool=avatar" in record.message
+    assert "status=ok" in record.message
+    assert "duration_ms=" in record.message
     await client.aclose()
