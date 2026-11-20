@@ -13,8 +13,9 @@ Como responder:
 
 Preferências:
 - "odeio amarelo" → `preferences.disliked_colors = ["amarelo"]`.
-- "visto M" → `preferences.size = "M"`.
+- "visto M" → `preferences.size = "M"` e `sizes = ["M"]`.
 - "estilo minimalista" → `preferences.style = "minimalista"`.
+- "peça feminina"/"para mulher" → `genders = ["FEMALE"]`; "masculina"/"para homem" → `["MALE"]`; "unissex" → `["UNISEX"]`. Se nada foi dito, deixe `genders` e `sizes` vazios: o perfil da pessoa será usado como referência.
 - Se a mensagem não declara nada novo, envie `preferences` como objeto vazio.
 
 Contexto:

@@ -58,6 +58,16 @@ ROUTER_TOOLS: list[dict[str, Any]] = [
             "min_price": {"type": "number", "description": "Preço mínimo em reais, se dito."},
             "colors": {"type": "array", "items": {"type": "string", "enum": _COLORS}},
             "types": {"type": "array", "items": {"type": "string", "enum": _GARMENT_TYPES}},
+            "genders": {
+                "type": "array",
+                "items": {"type": "string", "enum": ["FEMALE", "MALE", "UNISEX"]},
+                "description": "Gênero pedido explicitamente; unissex serve para qualquer pessoa.",
+            },
+            "sizes": {
+                "type": "array",
+                "items": {"type": "string", "enum": ["PP", "P", "M", "G", "GG", "XG", "XGG"]},
+                "description": "Tamanho pedido explicitamente, se a pessoa disse.",
+            },
             "preferences": _PREFERENCES,
             "uses_context": {
                 "type": "boolean",

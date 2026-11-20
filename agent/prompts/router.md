@@ -12,7 +12,9 @@ Esquema obrigatório:
     "max_price": número ou null,
     "min_price": número ou null,
     "colors": ["cor pedida"],
-    "types": ["TOP", "BOTTOM", "DRESS"]
+    "types": ["TOP", "BOTTOM", "DRESS"],
+    "genders": ["FEMALE", "MALE", "UNISEX"],
+    "sizes": ["P", "M", "G", "GG"]
   },
   "preferences": {
     "disliked_colors": ["cor que a pessoa odeia"],
@@ -34,6 +36,7 @@ Preferências:
 - Extraia gostos e aversões que a pessoa declarar explicitamente (ex.: "odeio amarelo" → disliked_colors ["amarelo"]; "visto M" → size "M"; "estilo minimalista" → style "minimalista").
 - Se a mensagem não declara nada novo, retorne preferences como objeto vazio {}.
 - A pessoa pode usar sinônimos: "não gosto de amarelo", "detesto verde", "só uso preto" (neste último, favorite_colors ["preto"] e disliked_colors com outras cores apenas se dito).
+- Gênero e tamanho: "peça feminina" → genders ["FEMALE"]; "masculina" → ["MALE"]; "unissex" → ["UNISEX"]. "visto M" → sizes ["M"] e preferences.size "M". Se não foram ditos, deixe genders e sizes como listas vazias — o perfil da pessoa será usado como referência.
 
 Contexto:
 - uses_context = true quando a mensagem usa referência ("essa", "aquela", "a jaqueta", "a peça que você mostrou") dependente de turnos anteriores.

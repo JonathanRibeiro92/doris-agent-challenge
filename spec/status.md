@@ -12,9 +12,9 @@
 
 - Branch `solucao`, PR #1 `solucao → main` aberto no repositório privado.
 - Os 6 cenários de avaliação foram implementados e validados pelo proxy com a chave free (`openrouter/free`).
-- 38 testes automatizados passando; `compileall` limpo; `/health` respondendo dentro do compose.
+- 48 testes automatizados passando; `compileall` limpo; `/health` respondendo dentro do compose.
 - O fluxo principal (`search → garment_creation → tryon → show_artifact → resposta`) está completo.
-- Principais pendências: validação `down -v` do zero, filtro de tamanho/gênero e validação ponta a ponta dos faults E1–E3.
+- Principais pendências: validação `down -v` do zero e validação ponta a ponta dos faults E1–E3.
 - Publicar/compartilhar o repositório **não está sendo trabalhado**, por decisão do usuário.
 
 ---
@@ -29,10 +29,10 @@
 | 1 — Contrato e infra | T1.5 | ✅ | `LLMClient.call_tools()` envia definições e interpreta `tool_calls`; fallback para JSON/regras |
 | 2 — MVP | T2.1 a T2.5 | ✅ | Roteador, busca/filtro, try-on, integração SSE e cenário 1 validados |
 | 3 — Cenários e memória | T3.1 a T3.4 | ✅ | Opinião de look, small talk, memória de conversa e preferências implementados |
-| 4 — Robustez | T4.1, T4.4 | ✅ | Anti-injection em `p10`; 38 testes cobrindo os 6 cenários, o contrato SSE, os modelos Pydantic, imagens, tool calling e timeout |
+| 4 — Robustez | T4.1, T4.4 | ✅ | Anti-injection em `p10`; 48 testes cobrindo os 6 cenários, o contrato SSE, os modelos Pydantic, imagens, tool calling e timeout |
 | 4 — Robustez | T4.2 | ◐ | Retry/erros/resultado vazio implementados e testados em unidade; falta validar com `FAULTS_FILE` |
 | 4 — Robustez | T4.3 | ✅ | `asyncio.timeout_at(MAX_TURN_S)` aborta o turno com erro amigável; duração total e por etapa no `meta`/log |
-| 4 — Robustez | T4.5 | ✅ | Log estruturado com `conversation_id`, `user`, `intent`, `outcome`, `duration_ms` e latência por tool |
+| 4 — Robustez | T4.5 | ✅ | Log do turno com `conversation_id`, `user`, `intent`, `outcome` e `duration_ms`; cada chamada de tool registra `conversation_id`, `tool`, `status`, `attempt` e `duration_ms` |
 | 5 — Entrega | T5.1, T5.3 | ✅ | README completo; commit, push e PR #1 feitos; chave fora do git |
 | 5 — Entrega | T5.2 | ◐ | Smoke test executado com compose já rodando; falta `docker compose down -v && up --build` do zero |
 
@@ -60,7 +60,7 @@
 | RF-04 | ✅ | `conversation_store.recent()` alimenta o roteador; teste de histórico por conversa |
 | RF-05 | ✅ | Preferências por `user` completo; teste com `u_ana` × `u_ana__abc` |
 | RF-06 | ✅ | `recommend` / `look_review` / `small_talk` / `clarify`; cenário 6 sem tools |
-| RF-07 | ◐ | Preço e cores (pedidas/odiadas) filtrados em Python; `types` também. **Tamanho e gênero não são filtrados** |
+| RF-07 | ✅ | Preço, cores e `types` filtrados em Python; gênero vem de `gender`/tags/descrição (unissex serve para todos) e o tamanho de `sizes`/`preferences.size`. O catálogo atual não expõe tamanho, então esse filtro fica dormente sem descartar peças |
 | RF-08 | ✅ | Seletora via LLM com fallback determinístico; itens descartados não viram card |
 | RF-09 | ✅ | Pipeline completo em `pipelines/search.py` + `pipelines/tryon.py`; cards publicados |
 | RF-10 | ✅ | `Progress` mantém `id` estável entre `running → done/error` |
@@ -109,7 +109,7 @@
 
 ## 5. Validações já executadas
 
-- `python -m pytest -q agent/tests` → **38 passed**.
+- `python -m pytest -q agent/tests` → **48 passed**.
 - `python -m compileall -q agent` → OK.
 - `docker compose up --build -d` → proxy e agent no ar; frontend HTTP 200.
 - `docker compose exec agent python -c ".../health"` → `{"ok": true, "status": "ready"}`.
@@ -118,8 +118,11 @@
 - Smoke real via proxy com `data:image/jpeg;base64,...`: turno `outcome=done`, tools chamadas normalmente e a resposta final citou "Vi a referência que você enviou".
 - Chamada real à OpenRouter com `ROUTER_TOOLS` (`openrouter/free`) retornou `tool_calls` interpretável: `recommend` com `queries`, `colors`, `max_price` e `types`.
 - Testes de tempo: turno normal grava `outcome=done` + `timings` (rota, busca, try-on, resposta); `MAX_TURN_S=0,01` com LLM lento gera feedback `Tempo esgotado`, erro amigável e `outcome=timeout`.
-- Log das tools passou a incluir `tool`, `status`, `attempt` e `duration_ms`; teste unitário verifica o registro.
+- Log das tools passou a incluir `conversation_id`, `tool`, `status`, `attempt` e `duration_ms`; testes unitários verificam os caminhos de sucesso e erro/retry.
 - Turno real via proxy (`timing-check-1`): agente gravou `outcome=done`, `duration_ms=848`, `timings={route_ms: 842, answer_ms: 0}` no SQLite e no log estruturado.
+- Turno real via proxy (`timing-check-2`): log do container permite reconstruir a sequência `search_by_text → garment_creation ×2 → show_artifact ×2 → tryon → show_artifact`, cada linha com `conversation_id`, `status`, `attempt` e `duration_ms`, mais a linha final `outcome=error` por `429` da cota free.
+- RF-07: 9 testes unitários cobrem gênero por campo/tags/descrição, perfil como fallback, unissex, tamanho por `sizes`/preferência, catálogo sem tamanho e a composição com preço/cor; os 6 cenários continuam passando.
+- RF-07 com dados reais da tool (`search_by_text` "camisa"): `FEMALE` manteve 5 peças unissex e descartou `p28`/`p21` (masculinas); `MALE` manteve as 7. Nenhum produto do catálogo expõe tamanho, então esse filtro permaneceu inerte sem descartar nada.
 - `git status` limpo; `.env` fora dos commits; PR #1 aberto.
 
 ---
@@ -127,9 +130,8 @@
 ## 6. O que falta, em ordem de prioridade
 
 1. **Smoke do zero (T5.2):** executar `docker compose down -v && docker compose up --build -d`, rodar os 6 cenários e conferir `/admin/log`.
-2. **Filtro de tamanho/gênero (RF-07):** só se houver campo confiável nos dados retornados pela tool; hoje não há.
-3. **Fault injection E1–E3:** rodar com `FAULTS_FILE` no compose de desenvolvimento para validar retry/fallback em condições reais.
-4. **Teste dedicado para E7:** validar variações vagas como “me ajuda” e garantir pergunta de esclarecimento.
+2. **Fault injection E1–E3:** rodar com `FAULTS_FILE` no compose de desenvolvimento para validar retry/fallback em condições reais.
+3. **Teste dedicado para E7:** validar variações vagas como “me ajuda” e garantir pergunta de esclarecimento.
 
 ### Evoluções opcionais (não bloqueantes)
 

@@ -68,6 +68,15 @@ class AgentRuntime:
         colors = colors_from_text(text)
         if colors:
             constraints["colors"] = colors
+        if "feminino" in text or "mulher" in text:
+            constraints["genders"] = ["FEMALE"]
+        elif "masculino" in text or "homem" in text:
+            constraints["genders"] = ["MALE"]
+        elif "unissex" in text or "unisex" in text:
+            constraints["genders"] = ["UNISEX"]
+        size = re.search(r"\b(?:tamanho|visto|uso)\s*(?:o\s*)?(pp|p|m|g|gg|xg|xgg)\b", text)
+        if size:
+            constraints["sizes"] = [size.group(1).upper()]
         return RouteResult(intent="recommend", queries=[ctx.request.message.text],
                            constraints=constraints,
                            preferences=self._heuristic_preferences(text))
@@ -93,7 +102,7 @@ class AgentRuntime:
         if call.name == "recommend":
             queries = [str(q).strip() for q in (args.get("queries") or []) if str(q).strip()][:3]
             constraints = {}
-            for key in ("max_price", "min_price", "colors", "types"):
+            for key in ("max_price", "min_price", "colors", "types", "genders", "sizes"):
                 value = args.get(key)
                 if value is not None and value != []:
                     constraints[key] = value

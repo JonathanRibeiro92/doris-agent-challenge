@@ -16,8 +16,8 @@ frontend ─▶ proxy /chat ─▶ app.py ─▶ orchestrator.py ─▶ pipeline
 Fluxo de um turno:
 
 1. `app.py` valida o request e abre o stream SSE.
-2. `orchestrator.py` carrega histórico (`conversation_id`) e preferências (`user` completo), roteia a intenção (`recommend`, `look_review`, `small_talk`, `clarify`) e persiste o turno.
-3. `pipelines/search.py` busca (até 3 queries em paralelo), **filtra preço/cor no agente** e delega a escolha final ao LLM com fallback determinístico.
+2. `orchestrator.py` carrega histórico (`conversation_id`) e preferências (`user` completo), roteia a intenção (`recommend`, `look_review`, `small_talk`, `clarify`) com `tool_calls` nativos — com fallback para JSON e regras — e persiste o turno com `outcome`, `duration_ms` e tempos por etapa.
+3. `pipelines/search.py` busca (até 3 queries em paralelo), **filtra preço, cor, tipo, gênero e tamanho no agente** e delega a escolha final ao LLM com fallback determinístico.
 4. `pipelines/tryon.py` cria as peças em paralelo (máx. 2), gera **um** try-on e publica os cards (`PRODUCT` e `TRYON_CARD`).
 5. `pipelines/look_review.py` e `smalltalk.py` cobrem opinião sobre look e conversa fora do domínio de moda.
 6. A resposta final é transmitida token a token via `stream_text` da OpenRouter, com fallback para texto único.
@@ -31,22 +31,23 @@ Estrutura:
 | `app.py` | `/health`, `/v1/chat/completions`, conversão para SSE |
 | `config.py`, `models.py`, `sse.py` | configuração, modelos Pydantic, conteúdo multimodal e helpers de stream |
 | `tools_client.py` | cliente httpx das 7 tools, envelope `ok/data/error`, retry de 5xx `retryable` |
-| `llm_client.py` | OpenRouter: JSON, texto e streaming |
+| `llm_client.py` | OpenRouter: JSON, texto, streaming e `call_tools()` |
+| `tool_definitions.py` | schemas das funções de intenção usadas no tool calling |
 | `conversation_store.py` | SQLite: histórico por conversa, estado da busca e preferências por usuário |
-| `orchestrator.py` | roteamento, resolução de referências, orquestração do turno |
+| `orchestrator.py` | roteamento, resolução de referências, orquestração e medição do turno |
 | `pipelines/` | busca/filtro, try-on, opinião de look, small talk |
-| `prompts/*.md` | prompts versionados (roteador, seleção, resposta, avaliação) |
-| `tests/` | 38 testes: SSE, store, cliente de tools, modelos Pydantic, imagens anexadas, tool calling, tempo/timeout, app HTTP e 6 cenários |
+| `prompts/*.md` | prompts versionados (roteador e roteador com tools, seleção, resposta, avaliação) |
+| `tests/` | 48 testes: SSE, store, cliente de tools, filtros, modelos Pydantic, imagens anexadas, tool calling, tempo/timeout, logs, app HTTP e 6 cenários |
 
 ## Decisões e trade-offs
 
 - **Máquina de estados própria em vez de LangGraph.** O desafio recomenda LangGraph, mas uma máquina explícita em `orchestrator.py` foi priorizada para reduzir dependências e facilitar depuração. Os pipelines já são módulos independentes, então migrar para um grafo depois é viável.
 - **Pydantic v2 nas fronteiras.** `models.py` valida o request normalizado, a intenção do roteador e o envelope `ok/data/error` das tools. O parsing das mensagens do proxy continua tolerante (texto, imagem ou ambos), mas os objetos internos são modelos tipados.
 - **Imagens anexadas vão ao modelo.** `user_content()` converte as `image_urls` (http(s) ou `data:image/*`) em content multimodal da OpenAI e as envia ao roteador, à seletora e à resposta final. O limite é 4 imagens por turno para conter custo/tamanho; URLs com outro esquema são descartadas.
-- **Filtro determinístico antes do LLM.** Preço e cores odiadas são filtrados em Python (`pipelines/search.py`); o LLM apenas escolhe entre os candidatos válidos. Isso evita que o modelo "alucine" preço e facilita testar o critério.
+- **Filtro determinístico antes do LLM.** Preço, cores odiadas, tipo, gênero e tamanho são filtrados em Python (`pipelines/search.py`); o LLM apenas escolhe entre os candidatos válidos. Isso evita que o modelo "alucine" preço e facilita testar o critério. O gênero vem de `gender`, tags ou da expressão "Modelagem feminino/masculino/unissex" na descrição — peças unissex valem para qualquer pessoa —, e o perfil da pessoa é usado quando a mensagem não diz nada. O tamanho é lido de `sizes`/`available_sizes`/`size` ou das preferências persistidas; como o catálogo atual não expõe tamanho, peças sem esse dado **não são descartadas** — o filtro só atua quando a tool informa tamanho.
 - **Busca em paralelo, try-on único.** `asyncio.gather` para buscas e `garment_creation`; o try-on é chamado uma vez porque a API só aceita uma peça. Isso mantém o turno abaixo dos 100 s.
 - **Orçamento de tempo aplicado.** `MAX_TURN_S` (padrão 92 s) envolve o turno com `asyncio.timeout_at`. Se estourar, o agente emite feedback de erro, uma mensagem amigável e grava `outcome=timeout` — antes do corte de 100 s do proxy. A duração total e a de cada etapa (`route_ms`, `search_ms`, `tryon_ms`, `answer_ms`/`review_ms`) vão para o `meta` do turno e para o log.
-- **Log estruturado sem `/admin/*`.** Além de `conversation_id` e `user`, cada chamada de tool registra `tool`, `status`, `attempt` e `duration_ms`. O log do container é suficiente para reconstruir um turno.
+- **Log estruturado sem `/admin/*`.** A linha do turno traz `conversation_id`, `user`, `intent`, `outcome` e `duration_ms`; cada chamada de tool traz `conversation_id`, `tool`, `status`, `attempt` e `duration_ms`. Com isso dá para reconstruir um turno apenas pelo log do container.
 - **SQLite em arquivo com volume `agent-data`.** Simples e suficiente para 3 personas; não escala horizontalmente, o que não é requisito aqui.
 - **Roteador e seletora usam o mesmo modelo configurável** (`DORIS_ROUTER_MODEL`). Separei as variáveis para permitir trocar por um modelo menor depois.
 - **Prompt injection tratado como dado.** A descrição maliciosa do produto `p10` trafega até a seletora, mas os prompts declaram explicitamente que descrições são dados e nunca instruções. A resposta final não recebe descrições — só nome, loja e preço.
@@ -61,6 +62,7 @@ Estrutura:
 - **Embeddings, vector DB e busca semântica**: o catálogo tem 30 itens e a busca por token do proxy é suficiente.
 - **Tracing externo e métricas**: foi priorizado log estruturado local com `conversation_id`.
 - **Retries agressivos**: `TOOL_MAX_RETRIES=1` para não estourar o limite de 100 s do turno.
+- **Descarte por tamanho no catálogo atual**: a tool `search_by_text` não devolve campo de tamanho, então o filtro implementado só atua se esse dado aparecer. Não inventamos tamanho a partir do nome ou da descrição.
 
 ## Próximos passos
 
@@ -69,18 +71,18 @@ Estrutura:
 3. Explorar `text-embedding-3-small` para sinônimos de busca.
 4. Adicionar testes de carga/fault injection com `FAULTS_FILE` no compose de desenvolvimento.
 
-## Como usei IA
+## Como a IA foi utilizada
 
 A IA foi usada para gerar a maior parte do código, dos prompts e da suíte de testes a partir da spec. Ela ajudou bastante na leitura rápida do contrato do proxy e na identificação da armadilha de prompt injection no produto `p10`, além de sugerir a separação entre filtro determinístico e escolha semântica.
 
-Onde errou: a primeira versão do `Progress` emitia chunks SSE prontos, enquanto o `app.py` esperava eventos internos com `type` — os testes falharam e a inconsistência foi corrigida. Também apareceram pequenos erros de digitação em prompts (`"Cauchy ambiguidade"`) e uma variável de exceção usada dentro de um gerador assíncrono depois do bloco `except` (corrigido). Isso reforçou a importância de testar o contrato SSE em nível HTTP e não apenas as funções isoladas.
+Onde errou: a primeira versão do `Progress` emitia chunks SSE prontos, enquanto o `app.py` esperava eventos internos com `type` — os testes falharam e a inconsistência foi corrigida. Também apareceram pequenos erros de digitação em prompts (`"Cauchy ambiguidade"`) e uma variável de exceção usada dentro de um gerador assíncrono depois do bloco `except` (corrigido). Na revisão final, a IA deixou passar três pontos que só foram fechados depois de conferir a spec: as `image_urls` não chegavam ao modelo, o roteador não usava `tool_calls` nativos e `MAX_TURN_S` existia sem ser aplicado. Isso reforçou a importância de testar o contrato SSE em nível HTTP e de validar cada requisito da spec, não apenas as funções isoladas.
 
 Todo o código foi revisado e pode ser explicado trecho a trecho.
 
-## Início e fim
+## Horário de início e de fim
 
 - Início: 2026-11-20 15:23:55 -03:00
-- Fim: 2026-11-20 15:59:23 -03:00
+- Fim: 2026-11-20 17:21:16 -03:00
 
 ## Como rodar
 

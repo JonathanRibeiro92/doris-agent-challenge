@@ -75,6 +75,30 @@ async def test_call_logs_tool_status_and_duration(caplog):
 
     record = next(r for r in caplog.records if r.name == "doris.tools")
     assert "tool=avatar" in record.message
+    assert "conversation_id=c1" in record.message
     assert "status=ok" in record.message
     assert "duration_ms=" in record.message
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_error_log_keeps_conversation_id_and_retry(caplog):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        if len(calls) == 1:
+            return httpx.Response(503, json={"ok": False, "error": {
+                "code": "upstream_timeout", "message": "lento", "retryable": True}})
+        return httpx.Response(200, json={"ok": True, "data": {}})
+
+    client = ToolsClient(settings(), httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                                       base_url="http://proxy"))
+    with caplog.at_level(logging.WARNING, logger="doris.tools"):
+        await client.avatar("c9")
+
+    records = [r for r in caplog.records if r.name == "doris.tools"]
+    assert any("tool=avatar" in r.message and "conversation_id=c9" in r.message
+               and "status=error" in r.message and "code=upstream_timeout" in r.message
+               and "duration_ms=" in r.message for r in records)
     await client.aclose()
