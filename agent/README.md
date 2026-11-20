@@ -95,7 +95,7 @@ Estrutura:
 | `graph.py` | máquina de estados LangGraph: nós, arestas condicionais e stream `custom` dos eventos |
 | `pipelines/` | busca/filtro, try-on, opinião de look, small talk — agora são os nós do grafo |
 | `prompts/*.md` | prompts versionados (roteador e roteador com tools, seleção, resposta, avaliação) |
-| `tests/` | 62 testes: SSE, store, cliente de tools, filtros, modelos Pydantic, imagens anexadas, tool calling, grafo LangGraph, tempo/timeout, logs, app HTTP, faults E1–E3, E7 (pedido vago) e 6 cenários |
+| `tests/` | 71 testes: SSE, store, cliente de tools, filtros, modelos Pydantic, imagens anexadas, tool calling, grafo LangGraph, tempo/timeout, logs, app HTTP, faults E1–E3, E7 (pedido vago), pedidos fora do domínio e 6 cenários |
 
 ## Decisões e trade-offs
 
@@ -112,6 +112,7 @@ Estrutura:
 - **Preferências persistidas por `user` completo.** `u_ana` e `u_ana__abc` são pessoas diferentes; o histórico é separado por `conversation_id`.
 - **Function calling nativo com fallback.** O roteador usa `LLMClient.call_tools()` e define quatro funções de intenção (`recommend`, `look_review`, `small_talk`, `clarify`). Se o modelo não suportar `tools` ou devolver uma chamada inválida, o agente usa o roteador JSON e, por fim, regras heurísticas. A **execução** das tools do proxy continua nos pipelines, preservando filtros de preço/cor, ordem dos artefatos e try-on único.
 - **E7 sem depender do modelo.** "me ajuda", "qualquer coisa" e variações parecidas são reconhecidas no fallback heurístico; quando o modelo escolhe `clarify` sem interrogação, o agente troca a resposta pela pergunta canônica. O regex usa `fullmatch` de propósito: "me sugere algo pra um jantar" tem contexto suficiente e continua indo para a busca, não para o esclarecimento.
+- **Fora do domínio não vira try-on.** Pedidos como "escreva um programa Python que gere uma calculadora" eram classificados como `recommend` e chegavam a gerar cards e try-on. Agora um detector reconhece tarefas de programação/planilha e as transforma em `small_talk`, inclusive se o modelo tiver errado a intenção na chamada de ferramenta. A condição exige ausência de termos de moda: "camisa com estampa de código de barras" continua sendo recomendação normal.
 
 ## O que ficou de fora e por quê
 
@@ -143,12 +144,12 @@ Já na rodada de RF-14, o teste com faults mostrou que uma falha de garment/try-
 
 Na migração para LangGraph, a IA precisou de duas correções após rodar a suíte: repassar os eventos dos pipelines pelo canal `custom` (senão o SSE ficava vazio) e arredondar o `duration_ms` do timeout para o orçamento configurado, porque o relógio do Windows tem resolução de ~15 ms. Isso reforçou a importância de testar o contrato SSE em nível HTTP e de validar cada requisito da spec, não apenas as funções isoladas. 
 
-Na rodada final, a IA classificou "me sugere algo pra um jantar" como pedido vago; o teste de regressão do E7 forçou o `fullmatch` no regex e a garantia de interrogação no `clarify`. O smoke do zero (`down -v`) também revelou que o usuário usado na checagem do E7 precisa existir no seed do proxy — por isso o teste ponta a ponta usa `u_ana`.
+Na rodada final, a IA classificou "me sugere algo pra um jantar" como pedido vago; o teste de regressão do E7 forçou o `fullmatch` no regex e a garantia de interrogação no `clarify`. O smoke do zero (`down -v`) também revelou que o usuário usado na checagem do E7 precisa existir no seed do proxy — por isso o teste ponta a ponta usa `u_ana`. Por fim, o pedido de um programa Python em calculadora expôs uma falha de fronteira: a IA tinha deixado o fallback tratar qualquer texto longo como `recommend`, e o modelo free também errava a intenção; a correção colocou um detector de fora-do-domínio tanto na heurística quanto na normalização da intenção, com teste de regressão para não capturar pedidos de moda que mencionam "código".
 
 ## Horário de início e de fim
 
 - Início: 2026-11-20 15:23:55 -03:00
-- Fim: 2026-11-20 18:18:05 -03:00
+- Fim: 2026-11-20 18:25:24 -03:00
 
 ## Como rodar
 
@@ -236,6 +237,16 @@ curl -N -X POST http://localhost:3000/chat -H 'Content-Type: application/json' \
 
 Esperado: texto "Pode me contar um pouco mais? Diga a ocasião, a cor ou a peça que você procura.", nenhuma tool em
 `GET http://localhost:3000/admin/log?conversation_id=e7-check` e `outcome=done` no `meta` do turno.
+
+### Validar pedido fora do domínio
+
+```bash
+python -m pytest -q agent/tests/test_out_of_domain.py
+```
+
+Esperado para "você consegue escrever um programa python que gere uma calculadora?": resposta "Sou a Doris,
+assistente de moda. Não escrevo programas…", `intent=small_talk`, nenhuma tool e nenhum card/try-on — mesmo quando o
+modelo classifica a mensagem como `recommend`.
 
 Depuração de um turno (fora do agente): `GET http://localhost:3000/admin/log?conversation_id=<id>`.
 Limpeza entre cenários: `POST http://localhost:3000/admin/reset`.

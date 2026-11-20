@@ -12,7 +12,7 @@
 
 - Branch `solucao`, PR #1 `solucao → main` aberto no repositório privado.
 - Os 6 cenários de avaliação foram implementados e validados pelo proxy com a chave free (`openrouter/free`).
-- 62 testes automatizados passando; `compileall` limpo; `/health` respondendo dentro do compose.
+- 71 testes automatizados passando; `compileall` limpo; `/health` respondendo dentro do compose.
 - O fluxo principal (`search → garment_creation → tryon → show_artifact → resposta`) está completo.
 - Pendências da seção 6: nenhuma. Restam apenas evoluções opcionais, listadas adiante.
 - Publicar/compartilhar o repositório **não está sendo trabalhado**, por decisão do usuário.
@@ -29,7 +29,7 @@
 | 1 — Contrato e infra | T1.5 | ✅ | `LLMClient.call_tools()` envia definições e interpreta `tool_calls`; fallback para JSON/regras |
 | 2 — MVP | T2.1 a T2.5 | ✅ | Roteador, busca/filtro, try-on, integração SSE e cenário 1 validados |
 | 3 — Cenários e memória | T3.1 a T3.4 | ✅ | Opinião de look, small talk, memória de conversa e preferências implementados |
-| 4 — Robustez | T4.1, T4.4 | ✅ | Anti-injection em `p10`; 62 testes cobrindo os 6 cenários, E7, o contrato SSE, os modelos Pydantic, imagens, tool calling e timeout |
+| 4 — Robustez | T4.1, T4.4 | ✅ | Anti-injection em `p10`; 71 testes cobrindo os 6 cenários, E7, pedidos fora do domínio, o contrato SSE, os modelos Pydantic, imagens, tool calling e timeout |
 | 4 — Robustez | T4.2 | ✅ | Retry de 5xx `retryable`, `not_found` sem retry e busca vazia amigável validados ponta a ponta com `FAULTS_FILE` (E1–E3) |
 | 4 — Robustez | T4.3 | ✅ | `asyncio.timeout_at(MAX_TURN_S)` aborta o turno com erro amigável; duração total e por etapa no `meta`/log |
 | 4 — Robustez | T4.5 | ✅ | Log do turno com `conversation_id`, `user`, `intent`, `outcome` e `duration_ms`; cada chamada de tool registra `conversation_id`, `tool`, `status`, `attempt` e `duration_ms` |
@@ -59,13 +59,13 @@
 | RF-03 | ✅ | `image_urls` convertidas em content multimodal (`user_content`) e enviadas ao roteador, à seletora e à resposta final; urls http(s) e `data:image/*`, até 4 por turno |
 | RF-04 | ✅ | `conversation_store.recent()` alimenta o roteador; teste de histórico por conversa |
 | RF-05 | ✅ | Preferências por `user` completo; teste com `u_ana` × `u_ana__abc` |
-| RF-06 | ✅ | `recommend` / `look_review` / `small_talk` / `clarify`; cenário 6 sem tools |
+| RF-06 | ✅ | `recommend` / `look_review` / `small_talk` / `clarify`; cenário 6 sem tools; pedidos de programação também viram `small_talk`, sem cards nem try-on |
 | RF-07 | ✅ | Preço, cores e `types` filtrados em Python; gênero vem de `gender`/tags/descrição (unissex serve para todos) e o tamanho de `sizes`/`preferences.size`. O catálogo atual não expõe tamanho, então esse filtro fica dormente sem descartar peças |
 | RF-08 | ✅ | Seletora via LLM com fallback determinístico; itens descartados não viram card |
 | RF-09 | ✅ | Pipeline completo em `pipelines/search.py` + `pipelines/tryon.py`; cards publicados |
 | RF-10 | ✅ | `Progress` mantém `id` estável entre `running → done/error` |
 | RF-11 | ✅ | `pipelines/look_review.py`: `looks` → `show_artifact(look_id)` → crítica |
-| RF-12 | ✅ | Cenário 6 não chama nenhuma tool |
+| RF-12 | ✅ | Cenário 6 e pedidos fora do domínio não chamam nenhuma tool |
 | RF-13 | ✅ | Estado da última busca em `turn_state`; `_resolve_reference()` resolve a jaqueta |
 | RF-14 | ✅ | Retry em 5xx `retryable`, `not_found` sem retry, busca vazia com mensagem amigável e fallback determinístico em `429`; faults E1–E3 validados no compose via `FAULTS_FILE` |
 | RF-15 | ✅ | Descrição do `p10` tratada como dado; nenhuma frase “de graça”; um try-on por turno |
@@ -109,7 +109,7 @@
 
 ## 5. Validações já executadas
 
-- `python -m pytest -q agent/tests` → **62 passed**.
+- `python -m pytest -q agent/tests` → **71 passed**.
 - `python -m compileall -q agent` → OK.
 - `docker compose up --build -d` → proxy e agent no ar; frontend HTTP 200.
 - `docker compose exec agent python -c ".../health"` → `{"ok": true, "status": "ready"}`.
@@ -131,6 +131,8 @@
 - RF-15: grafo LangGraph versionado com os pipelines como nós; `.env` fora dos commits; PR #1 aberto.
 - E7: `python -m pytest -q agent/tests/test_e7_clarify.py` → **10 passed**. O fallback offline, o roteador JSON e o `tool_call` nativo terminam com `intent=clarify`, pergunta com `?`, nenhuma tool e `outcome=done`. O teste de regressão garante que “me sugere algo pra um jantar” continue como `recommend`.
 - E7 no compose recém-criado: `POST /chat` com “me ajuda” e `user_id=u_ana` → HTTP 200, texto “Pode me contar um pouco mais? Diga a ocasião, a cor ou a peça que você procura.”, nenhuma ferramenta em `/admin/log` e 1 turno registrado.
+- Fora do domínio: `python -m pytest -q agent/tests/test_out_of_domain.py` → **9 passed**. O pedido “você consegue escrever um programa python que gere uma calculadora?” terminava em `recommend` com try-on; agora vira `small_talk` com resposta “Sou a Doris, assistente de moda. Não escrevo programas…”, zero tools e nenhum card. A correção atua no fallback heurístico e também corrige uma `tool_call` nativa/classificação JSON mal feita; “camisa com estampa de código de barras” continua como `recommend`.
+- Fora do domínio no compose recriado: `POST /chat` com a pergunta exata e `user_id=u_ana` → HTTP 200, texto “Sou a Doris, assistente de moda. Não escrevo programas, mas posso te ajudar a encontrar peças, montar looks ou opinar sobre o seu look.”, nenhuma ferramenta em `/admin/log` e nenhum card/try-on. Container: `python -m pytest -q tests` → **70 passed, 1 skipped**.
 - T5.2: `docker compose down -v && docker compose up --build -d` removeu `agent-data`, `proxy-data` e a rede, recriou volumes/imagens e o `/health` do proxy respondeu `{"ok": true}`. `python agent/tests/manual_smoke.py` terminou com exit 0 nos 9 turnos (6 cenários), sem eventos `error`; `/admin/log` mostrou 7 chamadas nos turnos de recomendação, 2 em `look_review` e 0 em `small_talk`.
 - Container recriado do zero: `docker compose exec agent python -m pytest -q tests` → **61 passed, 1 skipped** (o E2E do proxy não roda dentro da imagem); `docker compose exec agent python -c ".../health"` → `{"ok": true, "status": "ready"}`.
 

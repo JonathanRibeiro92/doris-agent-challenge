@@ -52,6 +52,31 @@ def _is_vague_request(text: str) -> bool:
     return bool(_VAGUE_REQUEST.fullmatch(_norm(text).strip()))
 
 
+# Pedidos de programação não são intenção de compra. Sem este guarda-chuva, um
+# modelo que erra a classificação — ou o fallback sem modelo — transforma
+# "escreva um programa Python" em busca de peças e num try-on sem sentido.
+_OUT_OF_DOMAIN_TASK = re.compile(
+    r"\b(python|javascript|typescript|java|c\+\+|c#|php|ruby|rust|"
+    r"programar|programacao|programa|codigo|codificar|script|algoritmo|"
+    r"calculadora|funcao|metodo|classe|debug|compilar|html|css|sql|"
+    r"react|angular|vue|node|dotnet|excel|planilha)\b"
+)
+_FASHION_TERMS = (
+    r"(roupa|roupas|look|vestir|camisa|vestido|jaqueta|peca|pecas|moda|"
+    r"blusa|calca|saia|tenis|bolsa|acessorio|jeans|linho|tamanho|cor)"
+)
+OUT_OF_DOMAIN_REPLY = (
+    "Sou a Doris, assistente de moda. Não escrevo programas, "
+    "mas posso te ajudar a encontrar peças, montar looks ou opinar sobre o seu look."
+)
+
+
+def _is_out_of_domain_task(text: str) -> bool:
+    """Identifica tarefas fora do domínio que não devem virar recomendação."""
+    normalized = _norm(text)
+    return bool(_OUT_OF_DOMAIN_TASK.search(normalized)) and not re.search(_FASHION_TERMS, normalized)
+
+
 log = logging.getLogger("doris.orchestrator")
 
 
@@ -82,6 +107,8 @@ class AgentRuntime:
             return RouteResult(intent="small_talk", reply="Paris é a capital da França.")
         if re.search(r"(ultimo look|meu look|o que voce acha|opiniao|acho o)", text):
             return RouteResult(intent="look_review")
+        if _is_out_of_domain_task(ctx.request.message.text):
+            return RouteResult(intent="small_talk", reply=OUT_OF_DOMAIN_REPLY)
         if _is_vague_request(ctx.request.message.text) or len(ctx.request.message.text.strip()) < 4:
             return RouteResult(intent="clarify", reply=CLARIFY_REPLY)
         constraints: dict[str, Any] = {}
@@ -163,6 +190,9 @@ class AgentRuntime:
         intent = str(raw.get("intent") or "recommend")
         if intent not in {"recommend", "look_review", "small_talk", "clarify"}:
             intent = "recommend"
+        if intent == "recommend" and _is_out_of_domain_task(ctx.request.message.text):
+            # Segunda barreira: corrige até uma tool_call nativa mal classificada.
+            intent = "small_talk"
         queries = [str(q).strip() for q in (raw.get("queries") or []) if str(q).strip()][:3]
         if not queries and intent == "recommend":
             queries = [ctx.request.message.text]

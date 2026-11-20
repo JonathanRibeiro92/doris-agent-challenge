@@ -84,7 +84,8 @@ ROUTER_TOOLS: list[dict[str, Any]] = [
     ),
     _function(
         "small_talk",
-        "Saudação ou pergunta geral sem relação com moda. Responda de forma curta e correta.",
+        "Saudação, pergunta geral ou tarefa sem relação com moda, como pedidos de código ou programação. "
+        "Responda de forma curta e correta; nunca recomende peças nem gere queries de busca para esses pedidos.",
         {"reply": {"type": "string", "description": "Resposta curta em português."}},
         ["reply"],
     ),
