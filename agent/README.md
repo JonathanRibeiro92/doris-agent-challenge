@@ -7,22 +7,24 @@ Implementação do agente no escopo permitido (`agent/` + serviço `agent` no `d
 O agente é um serviço FastAPI que fala o contrato OpenAI Chat Completions em streaming, com as extensões da Doris (`metadata` na requisição, campo `doris` para feedback e `show_artifact` para cards).
 
 ```
-frontend ─▶ proxy /chat ─▶ app.py ─▶ orchestrator.py ─▶ pipelines/ ─▶ tools_client.py ─▶ proxy /tools/*
-                                          │                 │
-                                          │                 └─▶ llm_client.py ─▶ OpenRouter
-                                          └─▶ conversation_store.py (SQLite)
+frontend ─▶ proxy /chat ─▶ app.py ─▶ orchestrator.py ─▶ graph.py (LangGraph) ─▶ pipelines/ ─▶ tools_client.py ─▶ proxy /tools/*
+                                          │                       │
+                                          │                       ├─▶ llm_client.py ─▶ OpenRouter
+                                          │                       └─▶ conversation_store.py (SQLite)
+                                          └─▶ SSE (eventos internos → chunks OpenAI)
 ```
 
 Fluxo de um turno:
 
 1. `app.py` valida o request e abre o stream SSE.
-2. `orchestrator.py` carrega histórico (`conversation_id`) e preferências (`user` completo), roteia a intenção (`recommend`, `look_review`, `small_talk`, `clarify`) com `tool_calls` nativos — com fallback para JSON e regras — e persiste o turno com `outcome`, `duration_ms` e tempos por etapa.
-3. `pipelines/search.py` busca (até 3 queries em paralelo), **filtra preço, cor, tipo, gênero e tamanho no agente** e delega a escolha final ao LLM com fallback determinístico.
-4. `pipelines/tryon.py` cria as peças em paralelo (máx. 2), gera **um** try-on e publica os cards (`PRODUCT` e `TRYON_CARD`).
-5. `pipelines/look_review.py` e `smalltalk.py` cobrem opinião sobre look e conversa fora do domínio de moda.
-6. A resposta final é transmitida token a token via `stream_text` da OpenRouter, com fallback para texto único.
+2. `orchestrator.py` carrega histórico (`conversation_id`) e preferências (`user` completo), monta o estado do grafo e persiste o turno com `outcome`, `duration_ms` e tempos por etapa.
+3. `graph.py` executa o LangGraph: o nó `route` escolhe a intenção (`recommend`, `look_review`, `small_talk`, `clarify`) com `tool_calls` nativos — com fallback para JSON e regras — e as arestas condicionais levam ao pipeline correspondente.
+4. `pipelines/search.py` busca (até 3 queries em paralelo), **filtra preço, cor, tipo, gênero e tamanho no agente** e delega a escolha final ao LLM com fallback determinístico.
+5. `pipelines/tryon.py` cria as peças em paralelo (máx. 2), gera **um** try-on e publica os cards (`PRODUCT` e `TRYON_CARD`).
+6. `pipelines/look_review.py` e `smalltalk.py` cobrem opinião sobre look e conversa fora do domínio de moda.
+7. O nó `answer` transmite a resposta final token a token via `stream_text` da OpenRouter, com fallback para texto único; o nó `finalize` fecha o grafo.
 
-Eventos internos (`{"type": "feedback"|"text"|"error"}`) são convertidos pelo `app.py` para chunks SSE. O `Progress` mantém o mesmo `id` entre `running` e `done/error`, como o frontend espera.
+Eventos internos (`{"type": "feedback"|"text"|"error"}`) saem dos nós pelo canal `custom` do LangGraph e são convertidos pelo `app.py` para chunks SSE. O `Progress` vive no estado do grafo e mantém o mesmo `id` entre `running` e `done/error`, como o frontend espera.
 
 Estrutura:
 
@@ -34,14 +36,15 @@ Estrutura:
 | `llm_client.py` | OpenRouter: JSON, texto, streaming e `call_tools()` |
 | `tool_definitions.py` | schemas das funções de intenção usadas no tool calling |
 | `conversation_store.py` | SQLite: histórico por conversa, estado da busca e preferências por usuário |
-| `orchestrator.py` | roteamento, resolução de referências, orquestração e medição do turno |
-| `pipelines/` | busca/filtro, try-on, opinião de look, small talk |
+| `orchestrator.py` | adaptação HTTP/SSE, roteamento, resolução de referências, resposta final e medição do turno |
+| `graph.py` | máquina de estados LangGraph: nós, arestas condicionais e stream `custom` dos eventos |
+| `pipelines/` | busca/filtro, try-on, opinião de look, small talk — agora são os nós do grafo |
 | `prompts/*.md` | prompts versionados (roteador e roteador com tools, seleção, resposta, avaliação) |
-| `tests/` | 51 testes: SSE, store, cliente de tools, filtros, modelos Pydantic, imagens anexadas, tool calling, tempo/timeout, logs, app HTTP, faults E1–E3 e 6 cenários |
+| `tests/` | 52 testes: SSE, store, cliente de tools, filtros, modelos Pydantic, imagens anexadas, tool calling, grafo LangGraph, tempo/timeout, logs, app HTTP, faults E1–E3 e 6 cenários |
 
 ## Decisões e trade-offs
 
-- **Máquina de estados própria em vez de LangGraph.** O desafio recomenda LangGraph, mas uma máquina explícita em `orchestrator.py` foi priorizada para reduzir dependências e facilitar depuração. Os pipelines já são módulos independentes, então migrar para um grafo depois é viável.
+- **LangGraph com os pipelines como nós.** A máquina de estados saiu do `if/else` do `orchestrator.py` para um `StateGraph` em `graph.py`: `route` decide a intenção, arestas condicionais escolhem `search`, `tryon`, `review` ou `small_talk`, e `finalize` encerra. Cada nó apenas chama o pipeline correspondente e repassa seus eventos pelo stream `custom`. O trade-off é uma dependência a mais (`langgraph==1.2.24`); o ganho é rastreabilidade do fluxo e facilidade de adicionar novos ramos sem mexer no transporte SSE.
 - **Pydantic v2 nas fronteiras.** `models.py` valida o request normalizado, a intenção do roteador e o envelope `ok/data/error` das tools. O parsing das mensagens do proxy continua tolerante (texto, imagem ou ambos), mas os objetos internos são modelos tipados.
 - **Imagens anexadas vão ao modelo.** `user_content()` converte as `image_urls` (http(s) ou `data:image/*`) em content multimodal da OpenAI e as envia ao roteador, à seletora e à resposta final. O limite é 4 imagens por turno para conter custo/tamanho; URLs com outro esquema são descartadas.
 - **Filtro determinístico antes do LLM.** Preço, cores odiadas, tipo, gênero e tamanho são filtrados em Python (`pipelines/search.py`); o LLM apenas escolhe entre os candidatos válidos. Isso evita que o modelo "alucine" preço e facilita testar o critério. O gênero vem de `gender`, tags ou da expressão "Modelagem feminino/masculino/unissex" na descrição — peças unissex valem para qualquer pessoa —, e o perfil da pessoa é usado quando a mensagem não diz nada. O tamanho é lido de `sizes`/`available_sizes`/`size` ou das preferências persistidas; como o catálogo atual não expõe tamanho, peças sem esse dado **não são descartadas** — o filtro só atua quando a tool informa tamanho.
@@ -56,7 +59,7 @@ Estrutura:
 
 ## O que ficou de fora e por quê
 
-- **LangGraph**: não foi necessário para o MVP; a migração é um próximo passo natural.
+- **Checkpointer e retomada do LangGraph**: não usamos `checkpointer` nem interrupt/`resume` porque o turno é curto e o histórico já vive no SQLite. A memória entre conversas continua sendo responsabilidade do `conversation_store.py`.
 - **Criação de peça a partir de fotos**: a tool `garment_creation` desta versão só aceita `search_item_id`.
 - **Try-on de múltiplas peças / looks completos**: a API responde `unsupported_combination`.
 - **Embeddings, vector DB e busca semântica**: o catálogo tem 30 itens e a busca por token do proxy é suficiente.
@@ -67,23 +70,23 @@ Estrutura:
 
 ## Próximos passos
 
-1. Substituir a máquina de estados por LangGraph, mantendo os pipelines atuais como nós.
-2. Avaliar `google/gemini-3.8-flash` como roteador (custo/latência) e comparar qualidade de seleção com `openai/gpt-6-luna`.
-3. Explorar `text-embedding-3-small` para sinônimos de busca.
-4. Rodar o smoke do zero (`down -v && up --build`) e cobrir variações vagas do pedido (E7).
+1. Avaliar `google/gemini-3.8-flash` como roteador (custo/latência) e comparar qualidade de seleção com `openai/gpt-6-luna`.
+2. Explorar `text-embedding-3-small` para sinônimos de busca.
+3. Rodar o smoke do zero (`down -v && up --build`) e cobrir variações vagas do pedido (E7).
+4. Se surgir necessidade de retomar turnos longos, avaliar um `checkpointer` do LangGraph em vez de ampliar o estado volátil atual.
 
 ## Como a IA foi utilizada
 
 A IA foi usada para gerar a maior parte do código, dos prompts e da suíte de testes a partir da spec. Ela ajudou bastante na leitura rápida do contrato do proxy e na identificação da armadilha de prompt injection no produto `p10`, além de sugerir a separação entre filtro determinístico e escolha semântica.
 
-Onde errou: a primeira versão do `Progress` emitia chunks SSE prontos, enquanto o `app.py` esperava eventos internos com `type` — os testes falharam e a inconsistência foi corrigida. Também apareceram pequenos erros de digitação em prompts (`"Cauchy ambiguidade"`) e uma variável de exceção usada dentro de um gerador assíncrono depois do bloco `except` (corrigido). Na revisão final, a IA deixou passar três pontos que só foram fechados depois de conferir a spec: as `image_urls` não chegavam ao modelo, o roteador não usava `tool_calls` nativos e `MAX_TURN_S` existia sem ser aplicado. Já na rodada de RF-14, o teste com faults mostrou que uma falha de garment/try-on ainda podia gerar uma resposta prometendo try-on, e o smoke com a cota free esgotada revelou que `text()` não convertia `429` em `LLMError`. Isso reforçou a importância de testar o contrato SSE em nível HTTP e de validar cada requisito da spec, não apenas as funções isoladas.
+Onde errou: a primeira versão do `Progress` emitia chunks SSE prontos, enquanto o `app.py` esperava eventos internos com `type` — os testes falharam e a inconsistência foi corrigida. Também apareceram pequenos erros de digitação em prompts (`"Cauchy ambiguidade"`) e uma variável de exceção usada dentro de um gerador assíncrono depois do bloco `except` (corrigido). Na revisão final, a IA deixou passar três pontos que só foram fechados depois de conferir a spec: as `image_urls` não chegavam ao modelo, o roteador não usava `tool_calls` nativos e `MAX_TURN_S` existia sem ser aplicado. Já na rodada de RF-14, o teste com faults mostrou que uma falha de garment/try-on ainda podia gerar uma resposta prometendo try-on, e o smoke com a cota free esgotada revelou que `text()` não convertia `429` em `LLMError`. Na migração para LangGraph, a IA precisou de duas correções após rodar a suíte: repassar os eventos dos pipelines pelo canal `custom` (senão o SSE ficava vazio) e arredondar o `duration_ms` do timeout para o orçamento configurado, porque o relógio do Windows tem resolução de ~15 ms. Isso reforçou a importância de testar o contrato SSE em nível HTTP e de validar cada requisito da spec, não apenas as funções isoladas.
 
 Todo o código foi revisado e pode ser explicado trecho a trecho.
 
 ## Horário de início e de fim
 
 - Início: 2026-11-20 15:23:55 -03:00
-- Fim: 2026-11-20 17:38:59 -03:00
+- Fim: 2026-11-20 17:52:56 -03:00
 
 ## Como rodar
 
@@ -121,6 +124,8 @@ Testes (sem Docker e sem chave de API):
 pip install -r agent/requirements.txt
 python -m pytest -q agent/tests
 ```
+
+O `requirements.txt` já inclui `langgraph==1.2.24`; não é preciso instalar nada além dele para rodar o grafo.
 
 ### Validar faults E1–E3 (RF-14)
 

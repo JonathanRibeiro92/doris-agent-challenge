@@ -11,6 +11,7 @@ flowchart LR
   subgraph Agent["agent/ (nosso)"]
     API[app.py FastAPI]
     ORC[orchestrator.py]
+    GR[graph.py LangGraph]
     Q[t1.2 ToolsClient httpx]
     L[t1.5 LLMClient OpenRouter]
     DB[(conversation_store.py SQLite)]
@@ -18,38 +19,34 @@ flowchart LR
     SSE[sse.py]
   end
   CHAT -->|request OpenAI + metadata| API
-  API --> ORC --> PIP
+  API --> ORC --> GR --> PIP
   PIP --> Q --> TOOLS
   PIP --> L --> OR["OpenRouter"]
-  ORC <--> DB
+  GR <--> DB
   API --> SSE --> CHAT --> UI[Frontend]
   TOOLS -. show_artifact .-> UI
 ```
 
-**Decisão:** começar com uma máquina de estados explícita (orientada a eventos), simples de depurar. Se sobrar tempo, migrar para LangGraph mantendo os mesmos módulos — o desafio recomenda, mas não exige.
+**Decisão (atualizada na RF-15):** a máquina de estados é um `StateGraph` do LangGraph em `graph.py`. Os módulos de `pipelines/` continuam sendo as unidades de trabalho, agora expostas como nós; as arestas condicionais substituem o antigo `if/else` do `orchestrator.py`.
 
 ## 2. Máquina de estados do turno
 
 ```mermaid
 stateDiagram-v2
-  [*] --> Parse
-  Parse --> Recall: carregar histórico + preferências
-  Recall --> Route: classificar intenção
-  Route --> Search: recommend
-  Route --> Looks: look_review
-  Route --> Chat: small_talk
-  Route --> Search: dúvida sobre produto (ex.: "tem jaqueta jeans?")
-  Search --> Select: filtrar preço/cor/gênero + LLM escolhe
-  Select --> Garment: garment_creation (paralelo)
-  Garment --> Tryon: tryon (uma peça)
-  Tryon --> Show: show_artifact(TRYON_CARD)
-  Show --> Answer: gerar texto final
-  Looks --> ShowLook: show_artifact(look_id) --> Answer
-  Chat --> Answer
-  Answer --> Persist: salvar turno + preferências extraídas
+  [*] --> Parse: app.py valida o request
+  Parse --> Recall: orchestrator carrega histórico + preferências
+  Recall --> Route: nó route (LangGraph)
+  Route --> Search: recommend → nó search (pipelines/search.py)
+  Route --> Looks: look_review → nó review
+  Route --> Chat: small_talk/clarify → nó small_talk
+  Search --> Tryon: há produtos → nó tryon (pipelines/tryon.py)
+  Search --> Finalize: busca vazia (texto amigável)
+  Tryon --> Answer: nó answer (stream final)
+  Looks --> Finalize
+  Chat --> Finalize
+  Answer --> Finalize: nó finalize define outcome=done
+  Finalize --> Persist: orchestrator salva turno + duração
   Persist --> [*]: finish_reason + [DONE]
-  Search --> NoResult: busca vazia --> reformular ou responder
-  NoResult --> Answer
 ```
 
 ## 3. Sequência do cenário 1 (fluxo feliz)
@@ -92,7 +89,8 @@ agent/
 ├── tool_definitions.py       # schemas das funções do roteador (T1.5)
 ├── conversation_store.py     # SQLite: mensagens (T1.4)
 ├── preferences.py            # SQLite: preferências por user (T3.4)
-├── orchestrator.py           # roteador + estado do turno (T2.1, T3.3)
+├── orchestrator.py           # transporte SSE + estado inicial/final do turno (T2.1, T3.3)
+├── graph.py                  # LangGraph: nós, arestas condicionais e stream custom (RF-15)
 ├── pipelines/
 │   ├── __init__.py
 │   ├── search.py             # busca, filtro, seleção (T2.2)
@@ -106,7 +104,7 @@ agent/
 ├── tests/
 │   ├── test_sse.py / test_tools_client.py / test_store.py  (T1.6)
 │   └── test_scenarios.py                                  (T4.4)
-├── requirements.txt          # + httpx, openai (opcional), langgraph (opcional), pytest
+├── requirements.txt          # + httpx, langgraph==1.2.24, pytest
 ├── Dockerfile                # existente; ajustar se precisar de volume/entrypoint
 └── README.md                 # entrega obrigatória (T5.1)
 ```
@@ -146,7 +144,7 @@ erDiagram
 | Um LLM para rotear + outro para responder (mesmo modelo) | Custo/latência menores | Duas chamadas; usar `gemini-3.8-flash` no roteador se necessário |
 | Tool calling nativo da OpenAI API via OpenRouter | Implementado em `LLMClient.call_tools()`; o roteador chama `recommend`/`look_review`/`small_talk`/`clarify` | Modelos sem suporte caem no roteador JSON e depois em regras; a execução das tools do proxy continua nos pipelines |
 | `show_artifact` sempre antes do texto final | Garante que o card apareça no turno correto | Ordem de eventos precisa ser testada (o proxy drena artefatos no `done`) |
-| Máquina de estados própria em vez de LangGraph | Começar rápido e depurar fácil | Menos "pronto para produção"; migrar se sobrar tempo |
+| LangGraph com os pipelines como nós (RF-15) | Fluxo explícito em `graph.py`, rastreável e extensível; o transporte SSE fica só no `orchestrator.py` | Mais uma dependência (`langgraph`) e necessidade de repassar eventos pelo canal `custom` |
 
 ## 7. Orçamento de tempo (turno de 100 s)
 

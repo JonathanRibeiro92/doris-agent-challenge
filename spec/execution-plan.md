@@ -138,7 +138,7 @@ graph TD
 | Memória vazar entre usuários (`__`) | Médio | Chave de preferências = `user` completo; testes com `u_ana__abc` |
 | Artefato não aparecer | Alto | `show_artifact` obrigatório em T2.3; conferir `/admin/log` (`n_artifacts`) |
 | Chave vazada no git | Crítico | `.env` no `.gitignore`; `git status` antes do commit (T5.3) |
-| Dependências do LangGraph atrasarem | Médio | Começar com máquina de estados simples; migrar depois se sobrar tempo |
+| Dependências do LangGraph atrasarem | Médio | Começar com máquina de estados simples; migração concluída na RF-15 com `langgraph==1.2.24` |
 
 ## 6. Ambiente e comandos úteis
 

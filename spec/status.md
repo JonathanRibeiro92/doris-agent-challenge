@@ -81,7 +81,7 @@
 | RNF-04 | ✅ | Paralelismo, try-on único, `MAX_TURN_S` aplicado e duração medida por etapa (`route_ms`, `search_ms`, `tryon_ms`, `answer_ms`) |
 | RNF-05 | ✅ | Log estruturado com `conversation_id`, `user`, `tool`, `status` e duração; agente não chama `/admin/*` |
 | RNF-06 | ✅ | Todas as seções obrigatórias em `agent/README.md` |
-| RNF-07 | ✅ | LangGraph não adotado; trade-off documentado no README (recomendação, não obrigação) |
+| RNF-07 | ✅ | LangGraph adotado na RF-15: `graph.py` com nós para os pipelines e arestas condicionais; detalhes no README |
 | RNF-08 | ✅ | Início e fim anotados em `agent/README.md` |
 
 ---
@@ -109,7 +109,7 @@
 
 ## 5. Validações já executadas
 
-- `python -m pytest -q agent/tests` → **51 passed**.
+- `python -m pytest -q agent/tests` → **52 passed**.
 - `python -m compileall -q agent` → OK.
 - `docker compose up --build -d` → proxy e agent no ar; frontend HTTP 200.
 - `docker compose exec agent python -c ".../health"` → `{"ok": true, "status": "ready"}`.
@@ -125,7 +125,10 @@
 - RF-07 com dados reais da tool (`search_by_text` "camisa"): `FEMALE` manteve 5 peças unissex e descartou `p28`/`p21` (masculinas); `MALE` manteve as 7. Nenhum produto do catálogo expõe tamanho, então esse filtro permaneceu inerte sem descartar nada.
 - RF-14/E1–E3: `agent/tests/faults_e2e_check.py` roda proxy real + agente real com `agent/faults/e1-e3.json` e `FakeLLM`; os 3 casos terminam `done` com o número esperado de chamadas. No compose, `FAULTS_FILE=/faults/e1-e3.json` reproduziu os mesmos 3 desfechos via `/chat` e `/admin/log`.
 - RF-14/`429`: `LLMClient.text()` passou a converter erros HTTP em `LLMError`; com a cota free esgotada, o compose sem faults voltou a terminar `outcome=done` com a resposta determinística.
-- `git status` limpo; `.env` fora dos commits; PR #1 aberto.
+- RF-15: `AgentRuntime.graph` expõe um `CompiledStateGraph` com os nós `route`, `search`, `tryon`, `review`, `small_talk`, `answer` e `finalize`. Os 6 cenários continuam passando com o mesmo contrato SSE; `test_graph.py` verifica a estrutura do grafo.
+- RF-15: rebuild da imagem do agente com `langgraph==1.2.24` (51 passed, 1 skipped no Python 3.11) e smoke no compose com `FAULTS_FILE=/faults/e1-e3.json`: E1/E2/E3 terminaram `done` com feedback de etapa e número esperado de tentativas; proxy restaurado sem faults depois.
+- RF-15/timeout: o `duration_ms` do turno abortado passou a ser no mínimo `MAX_TURN_S`, evitando leitura de 0 ms em Windows (resolução de ~15 ms do relógio).
+- RF-15: grafo LangGraph versionado com os pipelines como nós; `.env` fora dos commits; PR #1 aberto.
 
 ---
 
@@ -136,7 +139,7 @@
 
 ### Evoluções opcionais (não bloqueantes)
 
-- Migrar a máquina de estados para LangGraph mantendo os pipelines como nós.
+- Avaliar um `checkpointer` do LangGraph caso seja necessário retomar turnos longos.
 - Substituir `openrouter/free` por um modelo free fixo após comparar qualidade.
 - Adicionar backoff explícito em `429` do plano free.
 - Embeddings/sinônimos para a busca; tracing externo; CI no PR.

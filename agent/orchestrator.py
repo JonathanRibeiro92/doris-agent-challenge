@@ -13,7 +13,8 @@ from conversation_store import ConversationStore
 from llm_client import LLMClient, LLMError
 from models import (MAX_IMAGES_PER_TURN, ChatRequest, RouteResult, ToolCall, ToolCallResult,
                     TurnContext, parse_json_object, user_content)
-from pipelines import look_review, search as search_pipeline, smalltalk, tryon as tryon_pipeline
+# RF-15: a máquina de estados saiu daqui; os pipelines continuam como nós do grafo.
+from graph import GraphState, build_turn_graph
 from pipelines.search import colors_from_text
 from prompts import ANSWER, ROUTER, ROUTER_TOOLS
 from tool_definitions import ROUTER_TOOLS as ROUTER_TOOL_DEFINITIONS
@@ -40,6 +41,8 @@ class AgentRuntime:
         self.tools = tools or ToolsClient(self.settings)
         self.llm = llm or LLMClient(self.settings)
         self.store = store or ConversationStore(self.settings.db_path)
+        # Grafo compilado uma vez: cada turno só troca o estado inicial (ctx/progress).
+        self.graph = build_turn_graph(self)
 
     async def aclose(self) -> None:
         for client in (self.tools, self.llm):
@@ -256,6 +259,7 @@ class AgentRuntime:
 
     # ── turno ────────────────────────────────────────────────────────────────
     async def handle(self, req: ChatRequest) -> AsyncIterator[dict[str, Any]]:
+        """Executa o grafo do turno e entrega seus eventos internos ao transporte SSE."""
         started = time.monotonic()
         deadline = started + self.settings.max_turn_s
         timings: dict[str, int] = {}
@@ -268,10 +272,13 @@ class AgentRuntime:
         progress = Progress()
         self.store.append_turn(req.conversation_id, req.user, "user", req.message.text,
                                {"images": len(req.message.image_urls)})
+        streamed = False
 
         def record_turn(outcome: str, text: str, meta: dict[str, Any] | None = None) -> None:
+            # Mesmo em erro no meio do grafo, mantém a intenção já descoberta pelo nó route.
+            turn_intent = ctx.route.intent if ctx.route else intent
             payload = {
-                "intent": intent,
+                "intent": turn_intent,
                 "outcome": outcome,
                 "products": [p.get("search_item_id") for p in ctx.products],
                 "tryon_id": (ctx.tryon or {}).get("tryon_id"),
@@ -283,75 +290,42 @@ class AgentRuntime:
             self.store.append_turn(req.conversation_id, req.user, "assistant", text, payload)
             log.info(
                 "turno encerrado conversation_id=%s user=%s intent=%s outcome=%s duration_ms=%d timings=%s",
-                req.conversation_id, req.user, intent, outcome, payload["duration_ms"], timings,
+                req.conversation_id, req.user, turn_intent, outcome, payload["duration_ms"], timings,
             )
 
+        # Estado inicial do LangGraph: o mesmo ctx de sempre mais os controles do turno.
+        initial: GraphState = {
+            "ctx": ctx,
+            "intent": intent,
+            "timings": timings,
+            "streamed": False,
+            "outcome": "done",
+            "progress": progress,
+        }
         try:
             async with asyncio.timeout_at(deadline):
-                stage = time.monotonic()
-                yield progress.start("route", "Entendendo seu pedido…")
-                ctx.route = await self._route(ctx)
-                timings["route_ms"] = _ms(stage)
-                yield progress.update("route", "Entendido")
+                async for mode, data in self.graph.compiled.astream(
+                        initial, stream_mode=["custom", "values"]):
+                    if mode != "custom":
+                        # `values` só é usado para observar o desfecho do grafo.
+                        if data.get("outcome"):
+                            initial["outcome"] = data["outcome"]
+                        continue
+                    event = dict(data)
+                    if event.get("type") == "text":
+                        streamed = True
+                    yield event
 
-                if ctx.route.preferences:
-                    self.store.save_preferences(req.user, ctx.route.preferences)
-                    ctx.preferences.update({k: v for k, v in ctx.route.preferences.items() if v})
-
-                intent = ctx.route.intent
-                streamed = False
-                stage = time.monotonic()
-                if intent in {"small_talk", "clarify"}:
-                    ctx.answer_parts.append(await smalltalk.run(self.llm, self.settings, ctx))
-                    timings["answer_ms"] = _ms(stage)
-                elif intent == "look_review":
-                    async for event in look_review.run(self.llm, self.tools, self.settings, ctx, progress):
-                        yield event
-                    timings["review_ms"] = _ms(stage)
-                else:
-                    previous = (self.store.get_state(req.conversation_id).get("products") or [])
-                    resolved = self._resolve_reference(req.message.text, previous) if ctx.route.uses_context else None
-                    if resolved:
-                        ctx.products = [resolved]
-                        yield progress.start("search", "Usando a peça que mostrei antes…")
-                        yield progress.update("search", "Peça localizada")
-                    else:
-                        async for event in search_pipeline.run(
-                                self.llm, self.tools, self.settings, ctx, progress):
-                            yield event
-                    timings["search_ms"] = _ms(stage)
-
-                    if not ctx.products:
-                        # RF-14: o pipeline pode ter deixado uma explicação específica
-                        # (falha de garment/try-on). Não sobrescreva essa mensagem.
-                        if not ctx.answer_parts:
-                            ctx.answer_parts.append(
-                                "Não encontrei peças com essas características no catálogo. "
-                                "Posso tentar uma busca mais ampla se você quiser.")
-                    else:
-                        if not resolved:
-                            self.store.save_state(req.conversation_id, {"products": ctx.products})
-                        stage = time.monotonic()
-                        async for event in tryon_pipeline.run(self.tools, ctx, progress):
-                            yield event
-                        timings["tryon_ms"] = _ms(stage)
-                        # RF-14: o pipeline pode ter limpado `products` após uma falha
-                        # de garment/try-on. Nesse caso a explicação amigável já está em
-                        # `answer_parts`; não chamar a resposta final evita dizer que o
-                        # try-on está disponível quando nenhum card foi publicado.
-                        if ctx.products:
-                            stage = time.monotonic()
-                            async for piece in self._final_answer(ctx):
-                                streamed = True
-                                yield {"type": "text", "delta": piece}
-                            timings["answer_ms"] = _ms(stage)
-
+                if ctx.route:
+                    intent = ctx.route.intent
+                # Caminhos sem LLM de resposta (small talk, review, busca vazia e
+                # falhas de garment/try-on) já deixaram o texto em answer_parts.
                 if not streamed:
                     for part in ctx.answer_parts:
                         if part:
                             yield {"type": "text", "delta": part}
 
-                record_turn("done", "".join(ctx.answer_parts))
+                record_turn(initial["outcome"], "".join(ctx.answer_parts))
         except asyncio.CancelledError:
             raise
         except TimeoutError:
@@ -362,7 +336,12 @@ class AgentRuntime:
             ctx.answer_parts.append(message)
             yield progress.fail("timeout", "Tempo esgotado")
             yield {"type": "error", "message": message}
-            record_turn("timeout", message)
+            # No Windows `time.monotonic()` tem resolução de ~15 ms; em turnos com
+            # MAX_TURN_S pequeno a medição pode cair no mesmo tick e marcar 0 ms.
+            # O orçamento estourado é o mínimo honesto a registrar.
+            record_turn("timeout", message, {
+                "duration_ms": max(_ms(started), int(self.settings.max_turn_s * 1000)),
+            })
         except Exception as exc:  # noqa: BLE001 — nunca deixa o turno sem desfecho
             message = str(exc)[:300] or "erro no agente"
             yield progress.fail("erro", "Ocorreu um problema")
