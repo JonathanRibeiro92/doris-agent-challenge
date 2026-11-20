@@ -1,47 +1,84 @@
-"""Tipos internos e parsing do request OpenAI-compatible enviado pelo proxy."""
+"""Tipos internos e parsing do request OpenAI-compatible enviado pelo proxy.
+
+Os modelos usam Pydantic v2: o contrato é validado na fronteira (request do proxy e
+envelope das tools) e os objetos internos carregam os mesmos nomes de sempre.
+"""
 from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+Intent = Literal["recommend", "look_review", "small_talk", "clarify"]
 
 
-@dataclass(frozen=True)
-class IncomingMessage:
-    text: str
-    image_urls: list[str] = field(default_factory=list)
+class IncomingMessage(BaseModel):
+    """Mensagem atual: texto e imagens anexadas (o proxy não envia histórico)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    text: str = ""
+    image_urls: list[str] = Field(default_factory=list)
 
 
-@dataclass(frozen=True)
-class ChatRequest:
-    user: str
-    conversation_id: str
-    profile: dict[str, Any]
+class ChatRequest(BaseModel):
+    """Request já normalizado, com identidade e metadata obrigatórias."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    user: str = Field(min_length=1)
+    conversation_id: str = Field(min_length=1)
+    profile: dict[str, Any] = Field(default_factory=dict)
     message: IncomingMessage
     model: str = "doris-agent"
     stream: bool = True
 
 
-@dataclass(frozen=True)
-class RouteResult:
-    intent: str  # recommend | look_review | small_talk | clarify
-    queries: list[str] = field(default_factory=list)
-    constraints: dict[str, Any] = field(default_factory=dict)
-    preferences: dict[str, Any] = field(default_factory=dict)
+class RouteResult(BaseModel):
+    """Saída do roteador. `intent` é validado para evitar estados invisíveis."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    intent: Intent
+    queries: list[str] = Field(default_factory=list)
+    constraints: dict[str, Any] = Field(default_factory=dict)
+    preferences: dict[str, Any] = Field(default_factory=dict)
     reply: str = ""
     uses_context: bool = False
 
 
-@dataclass
-class TurnContext:
+class TurnContext(BaseModel):
+    """Estado mutável do turno, carregado do store e enriquecido pelos pipelines."""
+
     request: ChatRequest
-    history: list[dict[str, Any]] = field(default_factory=list)
-    preferences: dict[str, Any] = field(default_factory=dict)
+    history: list[dict[str, Any]] = Field(default_factory=list)
+    preferences: dict[str, Any] = Field(default_factory=dict)
     route: RouteResult | None = None
-    products: list[dict[str, Any]] = field(default_factory=list)
+    products: list[dict[str, Any]] = Field(default_factory=list)
     tryon: dict[str, Any] | None = None
-    answer_parts: list[str] = field(default_factory=list)
+    answer_parts: list[str] = Field(default_factory=list)
+
+
+class ToolErrorInfo(BaseModel):
+    """Campo `error` do envelope do proxy."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    code: str = "tool_error"
+    message: str = "falha na tool"
+    retryable: bool = False
+
+
+class ToolEnvelope(BaseModel):
+    """Envelope `{ok, data, error}` usado por todas as tools do proxy."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    ok: bool
+    data: dict[str, Any] | None = None
+    error: ToolErrorInfo | None = None
 
 
 def _clean_text(value: Any) -> str:
@@ -54,17 +91,19 @@ def _clean_text(value: Any) -> str:
 
 
 def parse_request(body: dict[str, Any]) -> ChatRequest:
-    """Extrai apenas o que o contrato garante. Levanta ValueError se faltar algo essencial."""
+    """Extrai e valida o que o contrato garante. Levanta ValueError se faltar algo essencial."""
     if not isinstance(body, dict):
         raise ValueError("corpo da requisição inválido")
     metadata = body.get("metadata") or {}
+    if not isinstance(metadata, dict):
+        raise ValueError("metadata inválido")
     conversation_id = metadata.get("conversation_id")
     user = body.get("user")
     if not conversation_id or not user:
         raise ValueError("metadata.conversation_id e user são obrigatórios")
 
     messages = body.get("messages") or []
-    if not messages:
+    if not messages or not isinstance(messages[-1], dict):
         raise ValueError("messages vazio")
     content = messages[-1].get("content", "")
     text = _clean_text(content)
@@ -76,16 +115,18 @@ def parse_request(body: dict[str, Any]) -> ChatRequest:
             image = part.get("image_url") or {}
             url = image.get("url") if isinstance(image, dict) else None
             if url:
-                images.append(url)
+                images.append(str(url))
 
-    return ChatRequest(
-        user=str(user),
-        conversation_id=str(conversation_id),
-        profile=dict(metadata.get("profile") or {}),
-        message=IncomingMessage(text=text, image_urls=images),
-        model=str(body.get("model") or "doris-agent"),
-        stream=bool(body.get("stream", True)),
-    )
+    # O model_validate final garante as restrições de non-empty mesmo se o chamador
+    # usar parse_request diretamente com valores inválidos.
+    return ChatRequest.model_validate({
+        "user": str(user),
+        "conversation_id": str(conversation_id),
+        "profile": dict(metadata.get("profile") or {}),
+        "message": {"text": text, "image_urls": images},
+        "model": str(body.get("model") or "doris-agent"),
+        "stream": bool(body.get("stream", True)),
+    })
 
 
 def parse_json_object(raw: str) -> dict[str, Any]:

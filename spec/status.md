@@ -10,9 +10,9 @@
 
 ## 1. Resumo executivo
 
-- Branch `solucao`, commit `87e21e6`, PR #1 `solucao → main` aberto no repositório privado.
+- Branch `solucao`, PR #1 `solucao → main` aberto no repositório privado.
 - Os 6 cenários de avaliação foram implementados e validados pelo proxy com a chave free (`openrouter/free`).
-- 21 testes automatizados passando; `compileall` limpo; `/health` respondendo dentro do compose.
+- 27 testes automatizados passando; `compileall` limpo; `/health` respondendo dentro do compose.
 - O fluxo principal (`search → garment_creation → tryon → show_artifact → resposta`) está completo.
 - Principais pendências: validação `down -v` do zero, medição/aplicação do limite de 100 s, envio das imagens anexadas ao modelo, filtro de tamanho/gênero e validação ponta a ponta dos faults E1–E3.
 - Publicar/compartilhar o repositório **não está sendo trabalhado**, por decisão do usuário.
@@ -25,11 +25,11 @@
 |---|---|---|---|
 | 0 — Ambiente | T0.1, T0.2, T0.3 | ✅ | Branch `solucao`, `.env` ignorado, spec revisada, baseline do compose validado |
 | 1 — Contrato e infra | T1.0, T1.2, T1.3, T1.4, T1.6 | ✅ | Interfaces congeladas em `architecture.md`; cliente de tools, SSE, store e testes prontos |
-| 1 — Contrato e infra | T1.1 | ◐ | Parsing funciona, mas com `@dataclass` em vez de Pydantic como sugerido na arquitetura |
+| 1 — Contrato e infra | T1.1 | ✅ | Modelos Pydantic v2 em `models.py` validam request, intenção e envelope das tools |
 | 1 — Contrato e infra | T1.5 | ◐ | `LLMClient` faz texto/JSON/stream; **não** usa `tool_calls` nativos (decisão documentada) |
 | 2 — MVP | T2.1 a T2.5 | ✅ | Roteador, busca/filtro, try-on, integração SSE e cenário 1 validados |
 | 3 — Cenários e memória | T3.1 a T3.4 | ✅ | Opinião de look, small talk, memória de conversa e preferências implementados |
-| 4 — Robustez | T4.1, T4.4 | ✅ | Anti-injection em `p10`; 21 testes cobrindo os 6 cenários e o contrato SSE |
+| 4 — Robustez | T4.1, T4.4 | ✅ | Anti-injection em `p10`; 27 testes cobrindo os 6 cenários, o contrato SSE e os modelos Pydantic |
 | 4 — Robustez | T4.2 | ◐ | Retry/erros/resultado vazio implementados e testados em unidade; falta validar com `FAULTS_FILE` |
 | 4 — Robustez | T4.3 | ◐ | Paralelismo e try-on único prontos; `MAX_TURN_S` existe mas não é aplicado; tempo não medido |
 | 4 — Robustez | T4.5 | ◐ | Logs com `conversation_id`/`user`; falta latência por tool no log do agente |
@@ -40,7 +40,7 @@
 
 | Planejado | Entregue | Impacto |
 |---|---|---|
-| Modelos Pydantic | `@dataclass` + validação manual em `models.py` | Nenhum para o contrato; menos validação automática de tipos |
+| Modelos Pydantic | Pydantic v2 em `models.py` + parsing tolerante em `parse_request()` | Nenhum: validação automática de tipos no request, na intenção e no envelope das tools |
 | `prompts/system.md` | `answer.md`, `review.md`, `router.md`, `search.md` | Melhor separação por responsabilidade |
 | `preferences.py` separado | Preferências em `conversation_store.py` | Mesmo comportamento; menos um arquivo |
 | Tool calling nativo | Roteador/código decide as tools | Mais previsível e testável; menos flexível para pedidos imprevistos |
@@ -109,7 +109,7 @@
 
 ## 5. Validações já executadas
 
-- `python -m pytest -q agent/tests` → **21 passed**.
+- `python -m pytest -q agent/tests` → **27 passed**.
 - `python -m compileall -q agent` → OK.
 - `docker compose up --build -d` → proxy e agent no ar; frontend HTTP 200.
 - `docker compose exec agent python -c ".../health"` → `{"ok": true, "status": "ready"}`.
@@ -160,5 +160,5 @@
 | Documentação de entrega | `agent/README.md` |
 | Requisitos / plano / arquitetura / aceite | `spec/` |
 | Compose | `docker-compose.yml` |
-| Commit | `87e21e6` (`solucao`) |
+| Commits | ver `git log` na branch `solucao` |
 | PR | [#1](https://github.com/JonathanRibeiro92/doris-agent-challenge/pull/1) |

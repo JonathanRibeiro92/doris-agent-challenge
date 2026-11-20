@@ -5,8 +5,10 @@ import asyncio
 from typing import Any
 
 import httpx
+from pydantic import ValidationError
 
 from config import Settings
+from models import ToolEnvelope
 
 
 class ToolError(Exception):
@@ -43,17 +45,23 @@ class ToolsClient:
                     data = response.json()
                 except ValueError:
                     data = {}
-                if not isinstance(data, dict):
-                    data = {}
-                if data.get("ok") is True:
-                    result = data.get("data")
-                    return result if isinstance(result, dict) else {}
-                error = data.get("error") if isinstance(data.get("error"), dict) else {}
+                try:
+                    envelope = ToolEnvelope.model_validate(data)
+                except ValidationError:
+                    envelope = ToolEnvelope(
+                        ok=False,
+                        error={"code": "invalid_envelope",
+                               "message": f"{tool} retornou um envelope inválido",
+                               "retryable": False},
+                    )
+                if envelope.ok:
+                    return envelope.data or {}
+                error = envelope.error
                 last_error = ToolError(
-                    str(error.get("message") or f"{tool} falhou (HTTP {response.status_code})"),
-                    str(error.get("code") or "tool_error"),
+                    str(error.message) if error else f"{tool} falhou (HTTP {response.status_code})",
+                    str(error.code) if error else "tool_error",
                     response.status_code,
-                    bool(error.get("retryable")),
+                    bool(error.retryable) if error else False,
                 )
                 if response.status_code < 500 or not last_error.retryable:
                     raise last_error

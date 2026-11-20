@@ -29,18 +29,19 @@ Estrutura:
 | Arquivo | Papel |
 |---|---|
 | `app.py` | `/health`, `/v1/chat/completions`, conversão para SSE |
-| `config.py`, `models.py`, `sse.py` | configuração, parsing do request, helpers de stream |
+| `config.py`, `models.py`, `sse.py` | configuração, modelos Pydantic do request/envelope, helpers de stream |
 | `tools_client.py` | cliente httpx das 7 tools, envelope `ok/data/error`, retry de 5xx `retryable` |
 | `llm_client.py` | OpenRouter: JSON, texto e streaming |
 | `conversation_store.py` | SQLite: histórico por conversa, estado da busca e preferências por usuário |
 | `orchestrator.py` | roteamento, resolução de referências, orquestração do turno |
 | `pipelines/` | busca/filtro, try-on, opinião de look, small talk |
 | `prompts/*.md` | prompts versionados (roteador, seleção, resposta, avaliação) |
-| `tests/` | 21 testes: SSE, store, cliente de tools, app HTTP e 6 cenários |
+| `tests/` | 27 testes: SSE, store, cliente de tools, modelos Pydantic, app HTTP e 6 cenários |
 
 ## Decisões e trade-offs
 
 - **Máquina de estados própria em vez de LangGraph.** O desafio recomenda LangGraph, mas uma máquina explícita em `orchestrator.py` foi priorizada para reduzir dependências e facilitar depuração. Os pipelines já são módulos independentes, então migrar para um grafo depois é viável.
+- **Pydantic v2 nas fronteiras.** `models.py` valida o request normalizado, a intenção do roteador e o envelope `ok/data/error` das tools. O parsing das mensagens do proxy continua tolerante (texto, imagem ou ambos), mas os objetos internos são modelos tipados.
 - **Filtro determinístico antes do LLM.** Preço e cores odiadas são filtrados em Python (`pipelines/search.py`); o LLM apenas escolhe entre os candidatos válidos. Isso evita que o modelo "alucine" preço e facilita testar o critério.
 - **Busca em paralelo, try-on único.** `asyncio.gather` para buscas e `garment_creation`; o try-on é chamado uma vez porque a API só aceita uma peça. Isso mantém o turno abaixo dos 100 s.
 - **SQLite em arquivo com volume `agent-data`.** Simples e suficiente para 3 personas; não escala horizontalmente, o que não é requisito aqui.
