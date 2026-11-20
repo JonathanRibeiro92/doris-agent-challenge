@@ -31,6 +31,27 @@ def _ms(started: float) -> int:
     return int((time.monotonic() - started) * 1000)
 
 
+# E7: pergunta canônica usada quando o pedido é vago e o modelo não soube —
+# ou não esteve disponível para — formular uma pergunta específica.
+CLARIFY_REPLY = (
+    "Pode me contar um pouco mais? Diga a ocasião, a cor ou a peça que você procura."
+)
+
+# `fullmatch` é importante: "me sugere algo pra um jantar" tem contexto
+# suficiente para recomendar e não deve cair aqui.
+_VAGUE_REQUEST = re.compile(
+    r"^(?:me ajuda|ajuda|ajude-me|me ajude|socorro|qualquer coisa|"
+    r"me sugere alguma coisa|me sugere algo|me indica algo|alguma coisa|algo|"
+    r"me de uma dica|me de uma ideia|o que voce tem|o que tem)"
+    r"\s*(?:por favor)?\s*[?!.]*\s*$"
+)
+
+
+def _is_vague_request(text: str) -> bool:
+    """Detecta pedidos sem informação útil de busca (E7) no fallback heurístico."""
+    return bool(_VAGUE_REQUEST.fullmatch(_norm(text).strip()))
+
+
 log = logging.getLogger("doris.orchestrator")
 
 
@@ -61,9 +82,8 @@ class AgentRuntime:
             return RouteResult(intent="small_talk", reply="Paris é a capital da França.")
         if re.search(r"(ultimo look|meu look|o que voce acha|opiniao|acho o)", text):
             return RouteResult(intent="look_review")
-        if len(ctx.request.message.text.strip()) < 4:
-            return RouteResult(intent="clarify",
-                               reply="Pode me contar um pouco mais? Diga a ocasião, a cor ou a peça que você procura.")
+        if _is_vague_request(ctx.request.message.text) or len(ctx.request.message.text.strip()) < 4:
+            return RouteResult(intent="clarify", reply=CLARIFY_REPLY)
         constraints: dict[str, Any] = {}
         price = re.search(r"(?:ate|abaixo de|menos de|max)\s*(?:r\$)?\s*(\d+(?:[.,]\d+)?)", text)
         if price:
@@ -149,6 +169,10 @@ class AgentRuntime:
         constraints = raw.get("constraints") if isinstance(raw.get("constraints"), dict) else {}
         preferences = raw.get("preferences") if isinstance(raw.get("preferences"), dict) else {}
         reply = str(raw.get("reply") or "").strip()
+        if intent == "clarify" and "?" not in reply:
+            # E7: mesmo que o modelo devolva uma instrução sem interrogação, a
+            # saída precisa ser uma pergunta; nunca inventar recomendação.
+            reply = CLARIFY_REPLY
         if intent in {"small_talk", "clarify"} and not reply:
             return self._heuristic_route(ctx)
         return RouteResult(

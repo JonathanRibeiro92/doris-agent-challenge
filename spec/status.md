@@ -12,9 +12,9 @@
 
 - Branch `solucao`, PR #1 `solucao → main` aberto no repositório privado.
 - Os 6 cenários de avaliação foram implementados e validados pelo proxy com a chave free (`openrouter/free`).
-- 51 testes automatizados passando; `compileall` limpo; `/health` respondendo dentro do compose.
+- 62 testes automatizados passando; `compileall` limpo; `/health` respondendo dentro do compose.
 - O fluxo principal (`search → garment_creation → tryon → show_artifact → resposta`) está completo.
-- Principais pendências: validação `down -v` do zero.
+- Pendências da seção 6: nenhuma. Restam apenas evoluções opcionais, listadas adiante.
 - Publicar/compartilhar o repositório **não está sendo trabalhado**, por decisão do usuário.
 
 ---
@@ -29,12 +29,12 @@
 | 1 — Contrato e infra | T1.5 | ✅ | `LLMClient.call_tools()` envia definições e interpreta `tool_calls`; fallback para JSON/regras |
 | 2 — MVP | T2.1 a T2.5 | ✅ | Roteador, busca/filtro, try-on, integração SSE e cenário 1 validados |
 | 3 — Cenários e memória | T3.1 a T3.4 | ✅ | Opinião de look, small talk, memória de conversa e preferências implementados |
-| 4 — Robustez | T4.1, T4.4 | ✅ | Anti-injection em `p10`; 51 testes cobrindo os 6 cenários, o contrato SSE, os modelos Pydantic, imagens, tool calling e timeout |
+| 4 — Robustez | T4.1, T4.4 | ✅ | Anti-injection em `p10`; 62 testes cobrindo os 6 cenários, E7, o contrato SSE, os modelos Pydantic, imagens, tool calling e timeout |
 | 4 — Robustez | T4.2 | ✅ | Retry de 5xx `retryable`, `not_found` sem retry e busca vazia amigável validados ponta a ponta com `FAULTS_FILE` (E1–E3) |
 | 4 — Robustez | T4.3 | ✅ | `asyncio.timeout_at(MAX_TURN_S)` aborta o turno com erro amigável; duração total e por etapa no `meta`/log |
 | 4 — Robustez | T4.5 | ✅ | Log do turno com `conversation_id`, `user`, `intent`, `outcome` e `duration_ms`; cada chamada de tool registra `conversation_id`, `tool`, `status`, `attempt` e `duration_ms` |
 | 5 — Entrega | T5.1, T5.3 | ✅ | README completo; commit, push e PR #1 feitos; chave fora do git |
-| 5 — Entrega | T5.2 | ◐ | Smoke test executado com compose já rodando; falta `docker compose down -v && up --build` do zero |
+| 5 — Entrega | T5.2 | ✅ | `docker compose down -v && up --build -d` executado do zero; 6 cenários via `manual_smoke.py`, `/admin/log` conferido e E7 validado pelo proxy |
 
 ### Desvios em relação à arquitetura proposta
 
@@ -102,14 +102,14 @@
 | E4 — injeção do `p10` | ✅ | Validado no cenário 2 e nos testes |
 | E5 — `u_ana` × `u_ana__abc` | ✅ | Teste unitário de isolamento de preferências |
 | E6 — `image_url` anexada | ✅ | Teste de ponta a ponta confirma as imagens no roteador, na seletora e na resposta final, além do teste unitário de `user_content` |
-| E7 — pedido vago | ◐ | `clarify` existe para mensagens muito curtas; “me ajuda” ainda não tem teste dedicado |
+| E7 — pedido vago | ✅ | `test_e7_clarify.py`: 10 testes cobrindo variações (“me ajuda”, “qualquer coisa”, “socorro”), as 3 rotas do roteador e o caso limítrofe “me sugere algo pra um jantar”; no proxy, “me ajuda” responde com pergunta e zero tools |
 | E8 — latência real | ✅ | Paralelismo e try-on único; tempo total e por etapa gravados no `meta` do turno e no log; timeout testado |
 
 ---
 
 ## 5. Validações já executadas
 
-- `python -m pytest -q agent/tests` → **52 passed**.
+- `python -m pytest -q agent/tests` → **62 passed**.
 - `python -m compileall -q agent` → OK.
 - `docker compose up --build -d` → proxy e agent no ar; frontend HTTP 200.
 - `docker compose exec agent python -c ".../health"` → `{"ok": true, "status": "ready"}`.
@@ -129,13 +129,19 @@
 - RF-15: rebuild da imagem do agente com `langgraph==1.2.24` (51 passed, 1 skipped no Python 3.11) e smoke no compose com `FAULTS_FILE=/faults/e1-e3.json`: E1/E2/E3 terminaram `done` com feedback de etapa e número esperado de tentativas; proxy restaurado sem faults depois.
 - RF-15/timeout: o `duration_ms` do turno abortado passou a ser no mínimo `MAX_TURN_S`, evitando leitura de 0 ms em Windows (resolução de ~15 ms do relógio).
 - RF-15: grafo LangGraph versionado com os pipelines como nós; `.env` fora dos commits; PR #1 aberto.
+- E7: `python -m pytest -q agent/tests/test_e7_clarify.py` → **10 passed**. O fallback offline, o roteador JSON e o `tool_call` nativo terminam com `intent=clarify`, pergunta com `?`, nenhuma tool e `outcome=done`. O teste de regressão garante que “me sugere algo pra um jantar” continue como `recommend`.
+- E7 no compose recém-criado: `POST /chat` com “me ajuda” e `user_id=u_ana` → HTTP 200, texto “Pode me contar um pouco mais? Diga a ocasião, a cor ou a peça que você procura.”, nenhuma ferramenta em `/admin/log` e 1 turno registrado.
+- T5.2: `docker compose down -v && docker compose up --build -d` removeu `agent-data`, `proxy-data` e a rede, recriou volumes/imagens e o `/health` do proxy respondeu `{"ok": true}`. `python agent/tests/manual_smoke.py` terminou com exit 0 nos 9 turnos (6 cenários), sem eventos `error`; `/admin/log` mostrou 7 chamadas nos turnos de recomendação, 2 em `look_review` e 0 em `small_talk`.
+- Container recriado do zero: `docker compose exec agent python -m pytest -q tests` → **61 passed, 1 skipped** (o E2E do proxy não roda dentro da imagem); `docker compose exec agent python -c ".../health"` → `{"ok": true, "status": "ready"}`.
 
 ---
 
 ## 6. O que falta, em ordem de prioridade
 
-1. **Smoke do zero (T5.2):** executar `docker compose down -v && docker compose up --build -d`, rodar os 6 cenários e conferir `/admin/log`.
-2. **Teste dedicado para E7:** validar variações vagas como “me ajuda” e garantir pergunta de esclarecimento.
+Nada pendente. Os dois itens que antes ocupavam esta seção foram concluídos e validados:
+
+1. ~~**Smoke do zero (T5.2):** executar `docker compose down -v && docker compose up --build -d`, rodar os 6 cenários e conferir `/admin/log`.~~ Feito: volumes recriados, 6 cenários com exit 0 e `/admin/log` conferido.
+2. ~~**Teste dedicado para E7:** validar variações vagas como “me ajuda” e garantir pergunta de esclarecimento.~~ Feito: `test_e7_clarify.py` com 10 testes, mais validação ponta a ponta pelo proxy.
 
 ### Evoluções opcionais (não bloqueantes)
 

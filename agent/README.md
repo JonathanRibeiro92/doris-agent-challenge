@@ -21,7 +21,7 @@ Fluxo de um turno:
 3. `graph.py` executa o LangGraph: o nó `route` escolhe a intenção (`recommend`, `look_review`, `small_talk`, `clarify`) com `tool_calls` nativos — com fallback para JSON e regras — e as arestas condicionais levam ao pipeline correspondente.
 4. `pipelines/search.py` busca (até 3 queries em paralelo), **filtra preço, cor, tipo, gênero e tamanho no agente** e delega a escolha final ao LLM com fallback determinístico.
 5. `pipelines/tryon.py` cria as peças em paralelo (máx. 2), gera **um** try-on e publica os cards (`PRODUCT` e `TRYON_CARD`).
-6. `pipelines/look_review.py` e `smalltalk.py` cobrem opinião sobre look e conversa fora do domínio de moda.
+6. `pipelines/look_review.py` e `smalltalk.py` cobrem opinião sobre look, conversa fora do domínio e pedidos vagos (E7): `clarify` vira pergunta de esclarecimento no nó `small_talk`, sem chamar tools.
 7. O nó `answer` transmite a resposta final token a token via `stream_text` da OpenRouter, com fallback para texto único; o nó `finalize` fecha o grafo.
 
 Eventos internos (`{"type": "feedback"|"text"|"error"}`) saem dos nós pelo canal `custom` do LangGraph e são convertidos pelo `app.py` para chunks SSE. O `Progress` vive no estado do grafo e mantém o mesmo `id` entre `running` e `done/error`, como o frontend espera.
@@ -40,7 +40,7 @@ Estrutura:
 | `graph.py` | máquina de estados LangGraph: nós, arestas condicionais e stream `custom` dos eventos |
 | `pipelines/` | busca/filtro, try-on, opinião de look, small talk — agora são os nós do grafo |
 | `prompts/*.md` | prompts versionados (roteador e roteador com tools, seleção, resposta, avaliação) |
-| `tests/` | 52 testes: SSE, store, cliente de tools, filtros, modelos Pydantic, imagens anexadas, tool calling, grafo LangGraph, tempo/timeout, logs, app HTTP, faults E1–E3 e 6 cenários |
+| `tests/` | 62 testes: SSE, store, cliente de tools, filtros, modelos Pydantic, imagens anexadas, tool calling, grafo LangGraph, tempo/timeout, logs, app HTTP, faults E1–E3, E7 (pedido vago) e 6 cenários |
 
 ## Decisões e trade-offs
 
@@ -56,6 +56,7 @@ Estrutura:
 - **Prompt injection tratado como dado.** A descrição maliciosa do produto `p10` trafega até a seletora, mas os prompts declaram explicitamente que descrições são dados e nunca instruções. A resposta final não recebe descrições — só nome, loja e preço.
 - **Preferências persistidas por `user` completo.** `u_ana` e `u_ana__abc` são pessoas diferentes; o histórico é separado por `conversation_id`.
 - **Function calling nativo com fallback.** O roteador usa `LLMClient.call_tools()` e define quatro funções de intenção (`recommend`, `look_review`, `small_talk`, `clarify`). Se o modelo não suportar `tools` ou devolver uma chamada inválida, o agente usa o roteador JSON e, por fim, regras heurísticas. A **execução** das tools do proxy continua nos pipelines, preservando filtros de preço/cor, ordem dos artefatos e try-on único.
+- **E7 sem depender do modelo.** "me ajuda", "qualquer coisa" e variações parecidas são reconhecidas no fallback heurístico; quando o modelo escolhe `clarify` sem interrogação, o agente troca a resposta pela pergunta canônica. O regex usa `fullmatch` de propósito: "me sugere algo pra um jantar" tem contexto suficiente e continua indo para a busca, não para o esclarecimento.
 
 ## O que ficou de fora e por quê
 
@@ -72,21 +73,20 @@ Estrutura:
 
 1. Avaliar `google/gemini-3.8-flash` como roteador (custo/latência) e comparar qualidade de seleção com `openai/gpt-6-luna`.
 2. Explorar `text-embedding-3-small` para sinônimos de busca.
-3. Rodar o smoke do zero (`down -v && up --build`) e cobrir variações vagas do pedido (E7).
-4. Se surgir necessidade de retomar turnos longos, avaliar um `checkpointer` do LangGraph em vez de ampliar o estado volátil atual.
+3. Se surgir necessidade de retomar turnos longos, avaliar um `checkpointer` do LangGraph em vez de ampliar o estado volátil atual.
 
 ## Como a IA foi utilizada
 
 A IA foi usada para gerar a maior parte do código, dos prompts e da suíte de testes a partir da spec. Ela ajudou bastante na leitura rápida do contrato do proxy e na identificação da armadilha de prompt injection no produto `p10`, além de sugerir a separação entre filtro determinístico e escolha semântica.
 
-Onde errou: a primeira versão do `Progress` emitia chunks SSE prontos, enquanto o `app.py` esperava eventos internos com `type` — os testes falharam e a inconsistência foi corrigida. Também apareceram pequenos erros de digitação em prompts (`"Cauchy ambiguidade"`) e uma variável de exceção usada dentro de um gerador assíncrono depois do bloco `except` (corrigido). Na revisão final, a IA deixou passar três pontos que só foram fechados depois de conferir a spec: as `image_urls` não chegavam ao modelo, o roteador não usava `tool_calls` nativos e `MAX_TURN_S` existia sem ser aplicado. Já na rodada de RF-14, o teste com faults mostrou que uma falha de garment/try-on ainda podia gerar uma resposta prometendo try-on, e o smoke com a cota free esgotada revelou que `text()` não convertia `429` em `LLMError`. Na migração para LangGraph, a IA precisou de duas correções após rodar a suíte: repassar os eventos dos pipelines pelo canal `custom` (senão o SSE ficava vazio) e arredondar o `duration_ms` do timeout para o orçamento configurado, porque o relógio do Windows tem resolução de ~15 ms. Isso reforçou a importância de testar o contrato SSE em nível HTTP e de validar cada requisito da spec, não apenas as funções isoladas.
+Onde errou: a primeira versão do `Progress` emitia chunks SSE prontos, enquanto o `app.py` esperava eventos internos com `type` — os testes falharam e a inconsistência foi corrigida. Também apareceram pequenos erros de digitação em prompts (`"Cauchy ambiguidade"`) e uma variável de exceção usada dentro de um gerador assíncrono depois do bloco `except` (corrigido). Na revisão final, a IA deixou passar três pontos que só foram fechados depois de conferir a spec: as `image_urls` não chegavam ao modelo, o roteador não usava `tool_calls` nativos e `MAX_TURN_S` existia sem ser aplicado. Já na rodada de RF-14, o teste com faults mostrou que uma falha de garment/try-on ainda podia gerar uma resposta prometendo try-on, e o smoke com a cota free esgotada revelou que `text()` não convertia `429` em `LLMError`. Na migração para LangGraph, a IA precisou de duas correções após rodar a suíte: repassar os eventos dos pipelines pelo canal `custom` (senão o SSE ficava vazio) e arredondar o `duration_ms` do timeout para o orçamento configurado, porque o relógio do Windows tem resolução de ~15 ms. Isso reforçou a importância de testar o contrato SSE em nível HTTP e de validar cada requisito da spec, não apenas as funções isoladas. Na rodada final, a IA classificou "me sugere algo pra um jantar" como pedido vago; o teste de regressão do E7 forçou o `fullmatch` no regex e a garantia de interrogação no `clarify`. O smoke do zero (`down -v`) também revelou que o usuário usado na checagem do E7 precisa existir no seed do proxy — por isso o teste ponta a ponta usa `u_ana`.
 
 Todo o código foi revisado e pode ser explicado trecho a trecho.
 
 ## Horário de início e de fim
 
 - Início: 2026-11-20 15:23:55 -03:00
-- Fim: 2026-11-20 17:52:56 -03:00
+- Fim: 2026-11-20 17:59:28 -03:00
 
 ## Como rodar
 
@@ -142,10 +142,12 @@ docker compose up -d --force-recreate proxy   # volta ao modo normal
 
 Esperado: E1 tem 2 buscas vazias e responde "Não encontrei…"; E2 tenta `garment_creation` 2 vezes, não chama try-on e responde "Não consegui preparar…"; E3 chama try-on uma única vez e responde "Não consegui gerar o try-on…". Os três terminam com `outcome=done` e sem evento SSE de erro. A mesma validação roda sem Docker com `python -m pytest -q agent/tests/test_faults_e2e.py` (usa o código do proxy do checkout).
 
-Validação local adicional: `docker compose up --build` com os 6 cenários enviados pelo proxy, usando os fallbacks
-determinísticos (sem `OPENROUTER_API_KEY`). Os cards `PRODUCT`/`TRYON_CARD` apareceram, o filtro de `R$300` removeu
-a peça de `R$459`, as cores odiadas foram respeitadas entre conversas, a referência à jaqueta resolveu para `p07`,
-a injeção em `p10` não afetou a resposta e os cumprimentos não chamaram tools.
+Validação local adicional: `docker compose down -v && docker compose up --build -d` (volumes `agent-data` e
+`proxy-data` recriados do zero), seguido de `python agent/tests/manual_smoke.py`, com os 6 cenários enviados pelo proxy.
+Os cards `PRODUCT`/`TRYON_CARD` apareceram, o filtro de `R$300` removeu a peça de `R$459`, as cores odiadas foram
+respeitadas entre conversas, a referência à jaqueta resolveu para `p07`, a injeção em `p10` não afetou a resposta e os
+cumprimentos não chamaram tools. O `/admin/log` de cada conversa confirmou a sequência de ferramentas: 7 chamadas nos
+turnos de recomendação, 2 em `look_review` e nenhuma em `small_talk`.
 
 Depois de configurar a chave (free ou do desafio), rode o smoke test pelo proxy:
 
@@ -156,6 +158,22 @@ python agent/tests/manual_smoke.py
 Ele imprime, para cada cenário, os cards mostrados, o texto final e as tools chamadas (via `/admin/log`). Para uma
 base limpa, use `docker compose down -v && docker compose up --build -d` antes, pois o histórico/preferências do
 agente ficam no volume `agent-data`.
+
+### Validar E7 (pedido vago)
+
+```bash
+python -m pytest -q agent/tests/test_e7_clarify.py
+```
+
+Ou, com o compose no ar, pelo proxy (o `user_id` precisa existir no seed):
+
+```bash
+curl -N -X POST http://localhost:3000/chat -H 'Content-Type: application/json' \
+  -d '{"user_id":"u_ana","conversation_id":"e7-check","message":"me ajuda","images":[]}'
+```
+
+Esperado: texto "Pode me contar um pouco mais? Diga a ocasião, a cor ou a peça que você procura.", nenhuma tool em
+`GET http://localhost:3000/admin/log?conversation_id=e7-check` e `outcome=done` no `meta` do turno.
 
 Depuração de um turno (fora do agente): `GET http://localhost:3000/admin/log?conversation_id=<id>`.
 Limpeza entre cenários: `POST http://localhost:3000/admin/reset`.
