@@ -6,8 +6,13 @@ services:
       AGENT_URL: http://agent:8000
       IMAGES_DIR: /seed-images
       DB_PATH: /data/proxy.db
+      # RF-14/E1–E3: vazio por padrão. Para validar as faults, suba o proxy com
+      # FAULTS_FILE=/faults/e1-e3.json (o arquivo é montado em /faults abaixo).
+      FAULTS_FILE: ${FAULTS_FILE:-}
     volumes:
       - ./seed-images:/seed-images:ro
+      # Regras de fault versionadas junto com o agente, montadas somente leitura.
+      - ./agent/faults:/faults:ro
       - proxy-data:/data
     depends_on: [agent]
 

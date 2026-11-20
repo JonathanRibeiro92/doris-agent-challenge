@@ -46,6 +46,8 @@ class ToolsClient:
         await self._client.aclose()
 
     async def call(self, tool: str, conversation_id: str, **payload: Any) -> dict[str, Any]:
+        # RF-14: retry só para 5xx com `retryable:true`. Erros como `not_found`
+        # e respostas 4xx são definitivos — repeti-los só gastaria o orçamento do turno.
         body = {"conversation_id": conversation_id, **payload}
         last_error: ToolError | None = None
         for attempt in range(self.settings.max_retries + 1):
@@ -86,6 +88,7 @@ class ToolsClient:
                 _log(logging.WARNING, tool, conversation_id,
                      "status=error code=%s attempt=%d duration_ms=%d message=%s",
                      last_error.code, attempt + 1, _ms(started), last_error.message[:200])
+                # Só tenta de novo se o proxy sinalizou erro transitório de servidor.
                 if response.status_code < 500 or not last_error.retryable:
                     raise last_error
             if attempt < self.settings.max_retries:

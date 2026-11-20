@@ -1,0 +1,23 @@
+{
+  "rules": [
+    {
+      "comment": "E1: 'inexistente' força busca vazia, inclusive na reformulação automática do agente.",
+      "tool": "search_by_text",
+      "match": {"query": "inexistente"},
+      "effect": "empty"
+    },
+    {
+      "comment": "E2: p02 falha nas duas tentativas (TOOL_MAX_RETRIES=1) com 5xx retryable; p01 fica livre para o caso E3.",
+      "tool": "garment_creation",
+      "match": {"item_ids": "p02"},
+      "effect": {"error": {"status": 503, "code": "upstream_timeout", "retryable": true}},
+      "times": 2
+    },
+    {
+      "comment": "E3: try-on com erro não retryable; o cliente não deve entrar em loop e deve responder com clareza.",
+      "tool": "tryon",
+      "match": {},
+      "effect": {"error": {"status": 422, "code": "not_found", "retryable": false}}
+    }
+  ]
+}

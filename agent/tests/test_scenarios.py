@@ -7,6 +7,7 @@ import pytest
 
 from config import Settings
 from fakes import FakeLLM, FakeTools, route, selected
+from llm_client import LLMError
 from models import ChatRequest, IncomingMessage, ToolCall, ToolCallResult
 from orchestrator import AgentRuntime
 from pipelines.search import colors_from_text
@@ -327,3 +328,34 @@ async def test_max_turn_s_aborts_with_friendly_error(tmp_path):
     assert meta["outcome"] == "timeout"
     assert meta["duration_ms"] >= 10
     assert "timings" in meta
+
+
+class FailingAnswerLLM(FakeLLM):
+    """Simula 429 do plano free na etapa final, sem afetar roteador/seletora."""
+
+    async def stream_text(self, system: str, user: Any, **kwargs: Any):
+        raise LLMError("falha no streaming da OpenRouter")
+        yield ""  # pragma: no cover — mantém o gerador assíncrono
+
+    async def text(self, system: str, user: Any, **kwargs: Any) -> str:
+        raise LLMError("falha ao obter texto da OpenRouter")
+
+
+@pytest.mark.asyncio
+async def test_final_answer_falls_back_when_llm_fails(tmp_path):
+    # RF-14: quando o modelo falha no fim, o turno ainda termina com `done` e
+    # uma resposta determinística baseada no produto já selecionado.
+    llm = FailingAnswerLLM(
+        routes=[route(queries=["camisa de linho branca"], constraints={"max_price": 300})],
+        selections=[selected("p01")],
+    )
+    tools = FakeTools()
+    runtime = make_runtime(tmp_path, llm, tools)
+
+    events = await collect(runtime, make_request("Camisa de linho branca até 300"))
+
+    text = " ".join(" ".join(e["delta"] for e in events if e["type"] == "text").split())
+    assert "Camisa de linho branca" in text
+    assert "Encontrei" in text
+    assert "error" not in [e["type"] for e in events]
+    assert last_assistant_meta(runtime, "c1")["outcome"] == "done"

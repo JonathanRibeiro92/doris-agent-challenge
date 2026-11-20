@@ -322,9 +322,12 @@ class AgentRuntime:
                     timings["search_ms"] = _ms(stage)
 
                     if not ctx.products:
-                        ctx.answer_parts.append(
-                            "Não encontrei peças com essas características no catálogo. "
-                            "Posso tentar uma busca mais ampla se você quiser.")
+                        # RF-14: o pipeline pode ter deixado uma explicação específica
+                        # (falha de garment/try-on). Não sobrescreva essa mensagem.
+                        if not ctx.answer_parts:
+                            ctx.answer_parts.append(
+                                "Não encontrei peças com essas características no catálogo. "
+                                "Posso tentar uma busca mais ampla se você quiser.")
                     else:
                         if not resolved:
                             self.store.save_state(req.conversation_id, {"products": ctx.products})
@@ -332,11 +335,16 @@ class AgentRuntime:
                         async for event in tryon_pipeline.run(self.tools, ctx, progress):
                             yield event
                         timings["tryon_ms"] = _ms(stage)
-                        stage = time.monotonic()
-                        async for piece in self._final_answer(ctx):
-                            streamed = True
-                            yield {"type": "text", "delta": piece}
-                        timings["answer_ms"] = _ms(stage)
+                        # RF-14: o pipeline pode ter limpado `products` após uma falha
+                        # de garment/try-on. Nesse caso a explicação amigável já está em
+                        # `answer_parts`; não chamar a resposta final evita dizer que o
+                        # try-on está disponível quando nenhum card foi publicado.
+                        if ctx.products:
+                            stage = time.monotonic()
+                            async for piece in self._final_answer(ctx):
+                                streamed = True
+                                yield {"type": "text", "delta": piece}
+                            timings["answer_ms"] = _ms(stage)
 
                 if not streamed:
                     for part in ctx.answer_parts:

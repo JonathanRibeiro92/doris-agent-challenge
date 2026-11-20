@@ -37,7 +37,7 @@ Estrutura:
 | `orchestrator.py` | roteamento, resolução de referências, orquestração e medição do turno |
 | `pipelines/` | busca/filtro, try-on, opinião de look, small talk |
 | `prompts/*.md` | prompts versionados (roteador e roteador com tools, seleção, resposta, avaliação) |
-| `tests/` | 48 testes: SSE, store, cliente de tools, filtros, modelos Pydantic, imagens anexadas, tool calling, tempo/timeout, logs, app HTTP e 6 cenários |
+| `tests/` | 51 testes: SSE, store, cliente de tools, filtros, modelos Pydantic, imagens anexadas, tool calling, tempo/timeout, logs, app HTTP, faults E1–E3 e 6 cenários |
 
 ## Decisões e trade-offs
 
@@ -61,7 +61,8 @@ Estrutura:
 - **Try-on de múltiplas peças / looks completos**: a API responde `unsupported_combination`.
 - **Embeddings, vector DB e busca semântica**: o catálogo tem 30 itens e a busca por token do proxy é suficiente.
 - **Tracing externo e métricas**: foi priorizado log estruturado local com `conversation_id`.
-- **Retries agressivos**: `TOOL_MAX_RETRIES=1` para não estourar o limite de 100 s do turno.
+- **Retries agressivos**: `TOOL_MAX_RETRIES=1` para não estourar o limite de 100 s do turno. Só 5xx com `retryable:true` é repetido; `not_found`/4xx falha na primeira.
+- **Fallback sem promessa falsa**: se `garment_creation` ou `tryon` falha, o agente limpa os produtos da resposta final e usa um texto amigável — nunca diz que o card está disponível quando ele não foi publicado. O `429` do plano free também virou `LLMError`, então a resposta determinística assume no lugar do modelo.
 - **Descarte por tamanho no catálogo atual**: a tool `search_by_text` não devolve campo de tamanho, então o filtro implementado só atua se esse dado aparecer. Não inventamos tamanho a partir do nome ou da descrição.
 
 ## Próximos passos
@@ -69,20 +70,20 @@ Estrutura:
 1. Substituir a máquina de estados por LangGraph, mantendo os pipelines atuais como nós.
 2. Avaliar `google/gemini-3.8-flash` como roteador (custo/latência) e comparar qualidade de seleção com `openai/gpt-6-luna`.
 3. Explorar `text-embedding-3-small` para sinônimos de busca.
-4. Adicionar testes de carga/fault injection com `FAULTS_FILE` no compose de desenvolvimento.
+4. Rodar o smoke do zero (`down -v && up --build`) e cobrir variações vagas do pedido (E7).
 
 ## Como a IA foi utilizada
 
 A IA foi usada para gerar a maior parte do código, dos prompts e da suíte de testes a partir da spec. Ela ajudou bastante na leitura rápida do contrato do proxy e na identificação da armadilha de prompt injection no produto `p10`, além de sugerir a separação entre filtro determinístico e escolha semântica.
 
-Onde errou: a primeira versão do `Progress` emitia chunks SSE prontos, enquanto o `app.py` esperava eventos internos com `type` — os testes falharam e a inconsistência foi corrigida. Também apareceram pequenos erros de digitação em prompts (`"Cauchy ambiguidade"`) e uma variável de exceção usada dentro de um gerador assíncrono depois do bloco `except` (corrigido). Na revisão final, a IA deixou passar três pontos que só foram fechados depois de conferir a spec: as `image_urls` não chegavam ao modelo, o roteador não usava `tool_calls` nativos e `MAX_TURN_S` existia sem ser aplicado. Isso reforçou a importância de testar o contrato SSE em nível HTTP e de validar cada requisito da spec, não apenas as funções isoladas.
+Onde errou: a primeira versão do `Progress` emitia chunks SSE prontos, enquanto o `app.py` esperava eventos internos com `type` — os testes falharam e a inconsistência foi corrigida. Também apareceram pequenos erros de digitação em prompts (`"Cauchy ambiguidade"`) e uma variável de exceção usada dentro de um gerador assíncrono depois do bloco `except` (corrigido). Na revisão final, a IA deixou passar três pontos que só foram fechados depois de conferir a spec: as `image_urls` não chegavam ao modelo, o roteador não usava `tool_calls` nativos e `MAX_TURN_S` existia sem ser aplicado. Já na rodada de RF-14, o teste com faults mostrou que uma falha de garment/try-on ainda podia gerar uma resposta prometendo try-on, e o smoke com a cota free esgotada revelou que `text()` não convertia `429` em `LLMError`. Isso reforçou a importância de testar o contrato SSE em nível HTTP e de validar cada requisito da spec, não apenas as funções isoladas.
 
 Todo o código foi revisado e pode ser explicado trecho a trecho.
 
 ## Horário de início e de fim
 
 - Início: 2026-11-20 15:23:55 -03:00
-- Fim: 2026-11-20 17:21:16 -03:00
+- Fim: 2026-11-20 17:38:59 -03:00
 
 ## Como rodar
 
@@ -120,6 +121,21 @@ Testes (sem Docker e sem chave de API):
 pip install -r agent/requirements.txt
 python -m pytest -q agent/tests
 ```
+
+### Validar faults E1–E3 (RF-14)
+
+As regras ficam em `agent/faults/e1-e3.json` e são montadas no proxy em `/faults`. Por padrão `FAULTS_FILE` está vazio; para ligar as faults no Docker:
+
+```powershell
+$env:FAULTS_FILE = '/faults/e1-e3.json'
+docker compose up -d --build --force-recreate
+# mensagens: "Camisa xadrez inexistente" (E1), "premium" (E2), "Camisa de linho branca" (E3)
+# conferir: GET http://localhost:3000/admin/log?conversation_id=<id>
+Remove-Item Env:FAULTS_FILE
+docker compose up -d --force-recreate proxy   # volta ao modo normal
+```
+
+Esperado: E1 tem 2 buscas vazias e responde "Não encontrei…"; E2 tenta `garment_creation` 2 vezes, não chama try-on e responde "Não consegui preparar…"; E3 chama try-on uma única vez e responde "Não consegui gerar o try-on…". Os três terminam com `outcome=done` e sem evento SSE de erro. A mesma validação roda sem Docker com `python -m pytest -q agent/tests/test_faults_e2e.py` (usa o código do proxy do checkout).
 
 Validação local adicional: `docker compose up --build` com os 6 cenários enviados pelo proxy, usando os fallbacks
 determinísticos (sem `OPENROUTER_API_KEY`). Os cards `PRODUCT`/`TRYON_CARD` apareceram, o filtro de `R$300` removeu

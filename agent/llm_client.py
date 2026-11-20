@@ -62,9 +62,14 @@ class LLMClient:
         self._require_key()
         payload = self._payload(system, user, model=model, temperature=temperature,
                                 max_tokens=max_tokens, stream=False, json_mode=False)
-        response = await self._client.post("/chat/completions", json=payload)
-        response.raise_for_status()
-        body = response.json()
+        # RF-14: erros HTTP (ex.: 429 do plano free) precisam virar LLMError para
+        # que a resposta final use o texto determinístico em vez de derrubar o turno.
+        try:
+            response = await self._client.post("/chat/completions", json=payload)
+            response.raise_for_status()
+            body = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise LLMError(f"falha ao obter texto da OpenRouter: {exc}") from exc
         try:
             return str(body["choices"][0]["message"]["content"] or "").strip()
         except (KeyError, IndexError, TypeError) as exc:

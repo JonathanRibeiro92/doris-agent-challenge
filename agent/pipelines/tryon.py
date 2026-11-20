@@ -24,6 +24,11 @@ async def run(tools: ToolsClient, ctx: TurnContext, progress: Any) -> AsyncItera
         if isinstance(result, dict) and result.get("garment_id"):
             pairs.append((product, result))
     if not pairs:
+        # RF-14/E2: sem garment não existe card nem try-on. Limpa a seleção para a
+        # resposta final não prometer um card que nunca foi publicado.
+        ctx.products = []
+        ctx.answer_parts.append(
+            "Não consegui preparar as peças agora. Tente novamente em instantes.")
         yield progress.fail("garment", "Não consegui preparar a peça")
         return
     yield progress.update("garment", "Peça pronta")
@@ -35,6 +40,11 @@ async def run(tools: ToolsClient, ctx: TurnContext, progress: Any) -> AsyncItera
     try:
         result = await tools.tryon(cid, str(pairs[0][1]["garment_id"]))
     except ToolError as exc:
+        # RF-14/E3: falha não retryable (ou esgotou retries) deve terminar com
+        # `done`, texto amigável e sem claim de try-on pronto no card.
+        ctx.products = []
+        ctx.answer_parts.append(
+            "Não consegui gerar o try-on agora. As peças continuam disponíveis; tente de novo.")
         yield progress.fail("tryon", f"Não consegui gerar o try-on: {exc.message}")
         return
     ctx.tryon = result

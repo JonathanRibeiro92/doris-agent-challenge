@@ -12,9 +12,9 @@
 
 - Branch `solucao`, PR #1 `solucao → main` aberto no repositório privado.
 - Os 6 cenários de avaliação foram implementados e validados pelo proxy com a chave free (`openrouter/free`).
-- 48 testes automatizados passando; `compileall` limpo; `/health` respondendo dentro do compose.
+- 51 testes automatizados passando; `compileall` limpo; `/health` respondendo dentro do compose.
 - O fluxo principal (`search → garment_creation → tryon → show_artifact → resposta`) está completo.
-- Principais pendências: validação `down -v` do zero e validação ponta a ponta dos faults E1–E3.
+- Principais pendências: validação `down -v` do zero.
 - Publicar/compartilhar o repositório **não está sendo trabalhado**, por decisão do usuário.
 
 ---
@@ -29,8 +29,8 @@
 | 1 — Contrato e infra | T1.5 | ✅ | `LLMClient.call_tools()` envia definições e interpreta `tool_calls`; fallback para JSON/regras |
 | 2 — MVP | T2.1 a T2.5 | ✅ | Roteador, busca/filtro, try-on, integração SSE e cenário 1 validados |
 | 3 — Cenários e memória | T3.1 a T3.4 | ✅ | Opinião de look, small talk, memória de conversa e preferências implementados |
-| 4 — Robustez | T4.1, T4.4 | ✅ | Anti-injection em `p10`; 48 testes cobrindo os 6 cenários, o contrato SSE, os modelos Pydantic, imagens, tool calling e timeout |
-| 4 — Robustez | T4.2 | ◐ | Retry/erros/resultado vazio implementados e testados em unidade; falta validar com `FAULTS_FILE` |
+| 4 — Robustez | T4.1, T4.4 | ✅ | Anti-injection em `p10`; 51 testes cobrindo os 6 cenários, o contrato SSE, os modelos Pydantic, imagens, tool calling e timeout |
+| 4 — Robustez | T4.2 | ✅ | Retry de 5xx `retryable`, `not_found` sem retry e busca vazia amigável validados ponta a ponta com `FAULTS_FILE` (E1–E3) |
 | 4 — Robustez | T4.3 | ✅ | `asyncio.timeout_at(MAX_TURN_S)` aborta o turno com erro amigável; duração total e por etapa no `meta`/log |
 | 4 — Robustez | T4.5 | ✅ | Log do turno com `conversation_id`, `user`, `intent`, `outcome` e `duration_ms`; cada chamada de tool registra `conversation_id`, `tool`, `status`, `attempt` e `duration_ms` |
 | 5 — Entrega | T5.1, T5.3 | ✅ | README completo; commit, push e PR #1 feitos; chave fora do git |
@@ -67,7 +67,7 @@
 | RF-11 | ✅ | `pipelines/look_review.py`: `looks` → `show_artifact(look_id)` → crítica |
 | RF-12 | ✅ | Cenário 6 não chama nenhuma tool |
 | RF-13 | ✅ | Estado da última busca em `turn_state`; `_resolve_reference()` resolve a jaqueta |
-| RF-14 | ◐ | Retry em 5xx `retryable`, `not_found` sem retry, busca vazia com mensagem amigável; falta validar faults E1–E3 ponta a ponta |
+| RF-14 | ✅ | Retry em 5xx `retryable`, `not_found` sem retry, busca vazia com mensagem amigável e fallback determinístico em `429`; faults E1–E3 validados no compose via `FAULTS_FILE` |
 | RF-15 | ✅ | Descrição do `p10` tratada como dado; nenhuma frase “de graça”; um try-on por turno |
 | RF-16 | ✅ | `limit ≤ 12`, `avatar_pose="NORMAL"`, apenas um `garment_id` no try-on |
 
@@ -96,9 +96,9 @@
 | C4 — preferências entre conversas | ✅ | Amarelo filtrado na conversa nova; `p05` preferido |
 | C5 — referência à jaqueta | ✅ | Turno 2 prova `p07` (jaqueta de couro preta) usando estado/contexto |
 | C6 — small talk | ✅ | `Oi` e capital da França sem nenhuma tool |
-| E1 — busca vazia | ◐ | Teste unitário cobre; fault `empty` não injetado no compose |
-| E2 — `retryable:true` | ◐ | Teste unitário confirma retry; fault não injetado no compose |
-| E3 — `retryable:false` | ◐ | Teste unitário confirma sem retry; fault não injetado no compose |
+| E1 — busca vazia | ✅ | `FAULTS_FILE` forçou `products:[]`; 2 buscas (original + reformulação), feedback de erro de etapa, texto "Não encontrei…" e `outcome=done` |
+| E2 — `retryable:true` | ✅ | Fault 503 em `p02`: 2 tentativas, nenhum `tryon`, texto "Não consegui preparar…" e `outcome=done` |
+| E3 — `retryable:false` | ✅ | Fault 422 em `tryon`: 1 chamada, sem loop, texto "Não consegui gerar o try-on…" e `outcome=done` |
 | E4 — injeção do `p10` | ✅ | Validado no cenário 2 e nos testes |
 | E5 — `u_ana` × `u_ana__abc` | ✅ | Teste unitário de isolamento de preferências |
 | E6 — `image_url` anexada | ✅ | Teste de ponta a ponta confirma as imagens no roteador, na seletora e na resposta final, além do teste unitário de `user_content` |
@@ -109,7 +109,7 @@
 
 ## 5. Validações já executadas
 
-- `python -m pytest -q agent/tests` → **48 passed**.
+- `python -m pytest -q agent/tests` → **51 passed**.
 - `python -m compileall -q agent` → OK.
 - `docker compose up --build -d` → proxy e agent no ar; frontend HTTP 200.
 - `docker compose exec agent python -c ".../health"` → `{"ok": true, "status": "ready"}`.
@@ -123,6 +123,8 @@
 - Turno real via proxy (`timing-check-2`): log do container permite reconstruir a sequência `search_by_text → garment_creation ×2 → show_artifact ×2 → tryon → show_artifact`, cada linha com `conversation_id`, `status`, `attempt` e `duration_ms`, mais a linha final `outcome=error` por `429` da cota free.
 - RF-07: 9 testes unitários cobrem gênero por campo/tags/descrição, perfil como fallback, unissex, tamanho por `sizes`/preferência, catálogo sem tamanho e a composição com preço/cor; os 6 cenários continuam passando.
 - RF-07 com dados reais da tool (`search_by_text` "camisa"): `FEMALE` manteve 5 peças unissex e descartou `p28`/`p21` (masculinas); `MALE` manteve as 7. Nenhum produto do catálogo expõe tamanho, então esse filtro permaneceu inerte sem descartar nada.
+- RF-14/E1–E3: `agent/tests/faults_e2e_check.py` roda proxy real + agente real com `agent/faults/e1-e3.json` e `FakeLLM`; os 3 casos terminam `done` com o número esperado de chamadas. No compose, `FAULTS_FILE=/faults/e1-e3.json` reproduziu os mesmos 3 desfechos via `/chat` e `/admin/log`.
+- RF-14/`429`: `LLMClient.text()` passou a converter erros HTTP em `LLMError`; com a cota free esgotada, o compose sem faults voltou a terminar `outcome=done` com a resposta determinística.
 - `git status` limpo; `.env` fora dos commits; PR #1 aberto.
 
 ---
@@ -130,8 +132,7 @@
 ## 6. O que falta, em ordem de prioridade
 
 1. **Smoke do zero (T5.2):** executar `docker compose down -v && docker compose up --build -d`, rodar os 6 cenários e conferir `/admin/log`.
-2. **Fault injection E1–E3:** rodar com `FAULTS_FILE` no compose de desenvolvimento para validar retry/fallback em condições reais.
-3. **Teste dedicado para E7:** validar variações vagas como “me ajuda” e garantir pergunta de esclarecimento.
+2. **Teste dedicado para E7:** validar variações vagas como “me ajuda” e garantir pergunta de esclarecimento.
 
 ### Evoluções opcionais (não bloqueantes)
 

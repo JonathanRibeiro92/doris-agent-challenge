@@ -83,3 +83,16 @@ async def test_call_tools_http_error_becomes_llm_error():
     with pytest.raises(LLMError):
         await client.call_tools("sistema", "mensagem", tools=TOOLS)
     await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_text_http_error_becomes_llm_error():
+    # RF-14: 429 do plano free não pode escapar como HTTPStatusError, senão o
+    # turno inteiro cai em `outcome=error` em vez de usar o fallback determinístico.
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, json={"error": "cota excedida"})
+
+    client = client_for(handler)
+    with pytest.raises(LLMError):
+        await client.text("sistema", "mensagem")
+    await client.aclose()
