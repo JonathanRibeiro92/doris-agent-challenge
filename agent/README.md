@@ -79,14 +79,21 @@ Estrutura:
 
 A IA foi usada para gerar a maior parte do código, dos prompts e da suíte de testes a partir da spec. Ela ajudou bastante na leitura rápida do contrato do proxy e na identificação da armadilha de prompt injection no produto `p10`, além de sugerir a separação entre filtro determinístico e escolha semântica.
 
-Onde errou: a primeira versão do `Progress` emitia chunks SSE prontos, enquanto o `app.py` esperava eventos internos com `type` — os testes falharam e a inconsistência foi corrigida. Também apareceram pequenos erros de digitação em prompts (`"Cauchy ambiguidade"`) e uma variável de exceção usada dentro de um gerador assíncrono depois do bloco `except` (corrigido). Na revisão final, a IA deixou passar três pontos que só foram fechados depois de conferir a spec: as `image_urls` não chegavam ao modelo, o roteador não usava `tool_calls` nativos e `MAX_TURN_S` existia sem ser aplicado. Já na rodada de RF-14, o teste com faults mostrou que uma falha de garment/try-on ainda podia gerar uma resposta prometendo try-on, e o smoke com a cota free esgotada revelou que `text()` não convertia `429` em `LLMError`. Na migração para LangGraph, a IA precisou de duas correções após rodar a suíte: repassar os eventos dos pipelines pelo canal `custom` (senão o SSE ficava vazio) e arredondar o `duration_ms` do timeout para o orçamento configurado, porque o relógio do Windows tem resolução de ~15 ms. Isso reforçou a importância de testar o contrato SSE em nível HTTP e de validar cada requisito da spec, não apenas as funções isoladas. Na rodada final, a IA classificou "me sugere algo pra um jantar" como pedido vago; o teste de regressão do E7 forçou o `fullmatch` no regex e a garantia de interrogação no `clarify`. O smoke do zero (`down -v`) também revelou que o usuário usado na checagem do E7 precisa existir no seed do proxy — por isso o teste ponta a ponta usa `u_ana`.
+### Onde errou: 
+A primeira versão do `Progress` emitia chunks SSE prontos, enquanto o `app.py` esperava eventos internos com `type` — os testes falharam e a inconsistência foi corrigida. Também apareceram pequenos erros de digitação em prompts (`"Cauchy ambiguidade"`) e uma variável de exceção usada dentro de um gerador assíncrono depois do bloco `except` (corrigido). 
 
-Todo o código foi revisado e pode ser explicado trecho a trecho.
+Na revisão final, a IA deixou passar três pontos que só foram fechados depois de conferir a spec: as `image_urls` não chegavam ao modelo, o roteador não usava `tool_calls` nativos e `MAX_TURN_S` existia sem ser aplicado. 
+
+Já na rodada de RF-14, o teste com faults mostrou que uma falha de garment/try-on ainda podia gerar uma resposta prometendo try-on, e o smoke com a cota free esgotada revelou que `text()` não convertia `429` em `LLMError`. 
+
+Na migração para LangGraph, a IA precisou de duas correções após rodar a suíte: repassar os eventos dos pipelines pelo canal `custom` (senão o SSE ficava vazio) e arredondar o `duration_ms` do timeout para o orçamento configurado, porque o relógio do Windows tem resolução de ~15 ms. Isso reforçou a importância de testar o contrato SSE em nível HTTP e de validar cada requisito da spec, não apenas as funções isoladas. 
+
+Na rodada final, a IA classificou "me sugere algo pra um jantar" como pedido vago; o teste de regressão do E7 forçou o `fullmatch` no regex e a garantia de interrogação no `clarify`. O smoke do zero (`down -v`) também revelou que o usuário usado na checagem do E7 precisa existir no seed do proxy — por isso o teste ponta a ponta usa `u_ana`.
 
 ## Horário de início e de fim
 
 - Início: 2026-11-20 15:23:55 -03:00
-- Fim: 2026-11-20 17:59:28 -03:00
+- Fim: 2026-11-20 18:13:28 -03:00
 
 ## Como rodar
 
