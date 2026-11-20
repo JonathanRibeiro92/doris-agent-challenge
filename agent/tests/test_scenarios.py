@@ -1,4 +1,5 @@
 import json
+from typing import Any
 
 import pytest
 
@@ -24,16 +25,24 @@ def make_runtime(tmp_path, llm: FakeLLM, tools: FakeTools) -> AgentRuntime:
 
 
 def make_request(text: str, user: str = "u_ana", cid: str = "c1",
-                 name: str = "Ana") -> ChatRequest:
+                 name: str = "Ana", image_urls: list[str] | None = None) -> ChatRequest:
     return ChatRequest(
         user=user, conversation_id=cid,
         profile={"name": name, "gender": "FEMALE", "city": "São Paulo"},
-        message=IncomingMessage(text=text),
+        message=IncomingMessage(text=text, image_urls=image_urls or []),
     )
 
 
 async def collect(runtime: AgentRuntime, request: ChatRequest) -> list[dict]:
     return [event async for event in runtime.handle(request)]
+
+
+def text_part(user: object) -> str:
+    """Extrai o texto de um conteúdo LLM (string antiga ou lista multimodal)."""
+    if isinstance(user, list):
+        return next((str(part.get("text", "")) for part in user
+                     if isinstance(part, dict) and part.get("type") == "text"), "")
+    return str(user)
 
 
 @pytest.mark.asyncio
@@ -106,7 +115,7 @@ async def test_scenario_4_preferences_survive_new_conversation(tmp_path):
     assert runtime.store.get_preferences("u_ana")["disliked_colors"] == ["amarelo"]
 
     await collect(runtime, make_request("Me sugere algo pra um jantar", cid="conv-b"))
-    selection_payloads = [json.loads(user) for system, user in llm.json_payloads
+    selection_payloads = [json.loads(text_part(user)) for system, user in llm.json_payloads
                           if "seletora" in system]
     candidates = {p["search_item_id"] for payload in selection_payloads
                   for p in payload["candidatos"]}
@@ -155,3 +164,39 @@ async def test_empty_search_ends_with_friendly_answer(tmp_path):
     kinds = [e["type"] for e in events]
     assert "error" not in kinds
     assert any("Não encontrei" in e["delta"] for e in events if e["type"] == "text")
+
+
+@pytest.mark.asyncio
+async def test_attached_images_reach_router_selector_and_final_answer(tmp_path):
+    http_url = "https://exemplo/referencia.jpg"
+    data_url = "data:image/jpeg;base64,abc"
+    llm = FakeLLM(
+        routes=[route(queries=["camisa de linho branca"],
+                      constraints={"max_price": 300, "colors": ["branco"]})],
+        selections=[selected("p01")],
+        answer="Considerei a imagem que você mandou.",
+    )
+    tools = FakeTools()
+    runtime = make_runtime(tmp_path, llm, tools)
+
+    await collect(runtime, make_request("Quero uma camisa parecida com esta",
+                                        image_urls=[http_url, data_url]))
+
+    by_stage: dict[str, Any] = {}
+    for _kind, system, user in llm.llm_inputs:
+        if "roteador" in system:
+            stage = "roteador"
+        elif "seletora" in system:
+            stage = "seletora"
+        elif "resposta final" in system:
+            stage = "resposta"
+        else:
+            continue
+        by_stage[stage] = user
+
+    assert set(by_stage) == {"roteador", "seletora", "resposta"}
+    for stage, content in by_stage.items():
+        urls = [part["image_url"]["url"] for part in content
+                if part.get("type") == "image_url"]
+        assert urls == [http_url, data_url], stage
+        assert text_part(content), stage

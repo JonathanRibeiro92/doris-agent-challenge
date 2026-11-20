@@ -13,6 +13,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 Intent = Literal["recommend", "look_review", "small_talk", "clarify"]
 
+MAX_IMAGES_PER_TURN = 4
+
 
 class IncomingMessage(BaseModel):
     """Mensagem atual: texto e imagens anexadas (o proxy não envia histórico)."""
@@ -88,6 +90,29 @@ def _clean_text(value: Any) -> str:
         return " ".join(str(part.get("text", "")) for part in value
                         if isinstance(part, dict) and part.get("type") == "text").strip()
     return str(value or "").strip()
+
+
+def user_content(text: str, image_urls: list[str] | None = None,
+                 *, max_images: int = MAX_IMAGES_PER_TURN) -> list[dict[str, Any]]:
+    """Monta o conteúdo multimodal da OpenAI a partir de texto e imagens anexadas.
+
+    Aceita URLs http(s) e data URLs de imagem. Limita a quantidade para conter
+    custo/tamanho do payload; o texto sempre vem primeiro.
+    """
+    parts: list[dict[str, Any]] = [{"type": "text", "text": str(text)}]
+    attached = 0
+    for raw in (image_urls or []):
+        if attached >= max_images:
+            break
+        if not isinstance(raw, str):
+            continue
+        url = raw.strip()
+        if not (url.startswith("http://") or url.startswith("https://")
+                or url.startswith("data:image/")):
+            continue
+        parts.append({"type": "image_url", "image_url": {"url": url}})
+        attached += 1
+    return parts
 
 
 def parse_request(body: dict[str, Any]) -> ChatRequest:

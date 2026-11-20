@@ -10,7 +10,7 @@ from typing import Any, AsyncIterator
 from config import Settings
 from conversation_store import ConversationStore
 from llm_client import LLMClient, LLMError
-from models import ChatRequest, RouteResult, TurnContext
+from models import MAX_IMAGES_PER_TURN, ChatRequest, RouteResult, TurnContext, user_content
 from pipelines import look_review, search as search_pipeline, smalltalk, tryon as tryon_pipeline
 from pipelines.search import colors_from_text
 from prompts import ANSWER, ROUTER
@@ -80,7 +80,7 @@ class AgentRuntime:
         state = self.store.get_state(ctx.request.conversation_id)
         payload = {
             "mensagem": ctx.request.message.text,
-            "imagens_anexadas": len(ctx.request.message.image_urls),
+            "imagens_anexadas": min(len(ctx.request.message.image_urls), MAX_IMAGES_PER_TURN),
             "perfil": ctx.request.profile,
             "historico_recente": ctx.history[-6:],
             "preferencias_conhecidas": ctx.preferences,
@@ -89,8 +89,10 @@ class AgentRuntime:
                 for p in (state.get("products") or [])[:4]
             ],
         }
+        content = user_content(json.dumps(payload, ensure_ascii=False),
+                               ctx.request.message.image_urls)
         try:
-            raw = await self.llm.json(ROUTER, json.dumps(payload, ensure_ascii=False),
+            raw = await self.llm.json(ROUTER, content,
                                       model=self.settings.router_model, max_tokens=900)
         except LLMError:
             return self._heuristic_route(ctx)
@@ -140,7 +142,8 @@ class AgentRuntime:
                       "status": (ctx.tryon or {}).get("status")},
             "nota": "O try-on já foi mostrado no chat como card; não descreva a imagem em detalhes.",
         }
-        user = json.dumps(payload, ensure_ascii=False)
+        user = user_content(json.dumps(payload, ensure_ascii=False),
+                            ctx.request.message.image_urls)
         emitted = 0
         try:
             async for piece in self.llm.stream_text(ANSWER, user, model=self.settings.model):

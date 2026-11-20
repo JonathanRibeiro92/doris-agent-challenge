@@ -103,20 +103,24 @@ class FakeLLM:
         self.review = review
         self.system_prompts: list[str] = []
         self.json_payloads: list[tuple[str, Any]] = []
+        self.llm_inputs: list[tuple[str, str, Any]] = []
 
     async def json(self, system: str, user: Any, **kwargs) -> dict[str, Any]:
         self.system_prompts.append(system)
         self.json_payloads.append((system, user))
+        self.llm_inputs.append(("json", system, user))
         if "roteador" in system:
             return self.routes.pop(0) if self.routes else {}
         return self.selections.pop(0) if self.selections else {"selected": []}
 
     async def text(self, system: str, user: Any, **kwargs) -> str:
         self.system_prompts.append(system)
+        self.llm_inputs.append(("text", system, user))
         return self.review if "Doris, uma assistente de moda" in system else self.answer
 
     async def stream_text(self, system: str, user: Any, **kwargs):
         self.system_prompts.append(system)
+        self.llm_inputs.append(("stream", system, user))
         for word in self.answer.split():
             yield word + " "
 

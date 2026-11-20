@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import unicodedata
 from typing import Any, AsyncIterator
 
 from config import Settings
 from llm_client import LLMClient, LLMError
-from models import TurnContext
+from models import MAX_IMAGES_PER_TURN, TurnContext, user_content
 from prompts import SEARCH
 from tools_client import ToolsClient
 
@@ -119,14 +120,16 @@ async def _select(llm: LLMClient, settings: Settings, ctx: TurnContext,
     } for p in candidates]
     payload = {
         "pedido": ctx.request.message.text,
+        "imagens_anexadas": min(len(ctx.request.message.image_urls), MAX_IMAGES_PER_TURN),
         "restricoes": ctx.route.constraints if ctx.route else {},
         "preferencias": ctx.preferences,
         "perfil": ctx.request.profile,
         "candidatos": summary,
     }
+    content = user_content(json.dumps(payload, ensure_ascii=False),
+                           ctx.request.message.image_urls)
     try:
-        import json
-        result = await llm.json(SEARCH, json.dumps(payload, ensure_ascii=False),
+        result = await llm.json(SEARCH, content,
                                 model=settings.router_model, max_tokens=700)
         chosen = result.get("selected") or []
         ids = [str(item.get("search_item_id")) for item in chosen

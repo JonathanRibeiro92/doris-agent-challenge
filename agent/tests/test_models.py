@@ -1,7 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
-from models import ChatRequest, RouteResult, ToolEnvelope, parse_request
+from models import ChatRequest, RouteResult, ToolEnvelope, parse_request, user_content
 
 
 def test_parse_request_extracts_contract_fields():
@@ -65,3 +65,18 @@ def test_tool_envelope_validates_nested_error_and_ignores_extras():
     assert envelope.error is not None
     assert envelope.error.code == "upstream_timeout"
     assert envelope.error.retryable is True
+
+
+def test_user_content_accepted_image_urls_and_limits_quantity():
+    content = user_content(
+        "descrição",
+        [" https://exemplo/a.jpg ", "data:image/png;base64,abc", "javascript:alert(1)",
+         None, "https://exemplo/b.jpg", "https://exemplo/c.jpg", "https://exemplo/d.jpg",
+         "https://exemplo/e.jpg"],
+        max_images=4,
+    )
+
+    assert content[0] == {"type": "text", "text": "descrição"}
+    urls = [part["image_url"]["url"] for part in content[1:]]
+    assert urls == ["https://exemplo/a.jpg", "data:image/png;base64,abc",
+                    "https://exemplo/b.jpg", "https://exemplo/c.jpg"]

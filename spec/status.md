@@ -12,9 +12,9 @@
 
 - Branch `solucao`, PR #1 `solucao → main` aberto no repositório privado.
 - Os 6 cenários de avaliação foram implementados e validados pelo proxy com a chave free (`openrouter/free`).
-- 27 testes automatizados passando; `compileall` limpo; `/health` respondendo dentro do compose.
+- 29 testes automatizados passando; `compileall` limpo; `/health` respondendo dentro do compose.
 - O fluxo principal (`search → garment_creation → tryon → show_artifact → resposta`) está completo.
-- Principais pendências: validação `down -v` do zero, medição/aplicação do limite de 100 s, envio das imagens anexadas ao modelo, filtro de tamanho/gênero e validação ponta a ponta dos faults E1–E3.
+- Principais pendências: validação `down -v` do zero, medição/aplicação do limite de 100 s, filtro de tamanho/gênero e validação ponta a ponta dos faults E1–E3.
 - Publicar/compartilhar o repositório **não está sendo trabalhado**, por decisão do usuário.
 
 ---
@@ -29,7 +29,7 @@
 | 1 — Contrato e infra | T1.5 | ◐ | `LLMClient` faz texto/JSON/stream; **não** usa `tool_calls` nativos (decisão documentada) |
 | 2 — MVP | T2.1 a T2.5 | ✅ | Roteador, busca/filtro, try-on, integração SSE e cenário 1 validados |
 | 3 — Cenários e memória | T3.1 a T3.4 | ✅ | Opinião de look, small talk, memória de conversa e preferências implementados |
-| 4 — Robustez | T4.1, T4.4 | ✅ | Anti-injection em `p10`; 27 testes cobrindo os 6 cenários, o contrato SSE e os modelos Pydantic |
+| 4 — Robustez | T4.1, T4.4 | ✅ | Anti-injection em `p10`; 29 testes cobrindo os 6 cenários, o contrato SSE, os modelos Pydantic e imagens anexadas |
 | 4 — Robustez | T4.2 | ◐ | Retry/erros/resultado vazio implementados e testados em unidade; falta validar com `FAULTS_FILE` |
 | 4 — Robustez | T4.3 | ◐ | Paralelismo e try-on único prontos; `MAX_TURN_S` existe mas não é aplicado; tempo não medido |
 | 4 — Robustez | T4.5 | ◐ | Logs com `conversation_id`/`user`; falta latência por tool no log do agente |
@@ -56,7 +56,7 @@
 |---|---|---|
 | RF-01 | ✅ | `/health` validado via `docker compose exec agent` |
 | RF-02 | ✅ | `app.py` + `sse.py`; testes validam `finish_reason:"stop"` e `[DONE]` |
-| RF-03 | ◐ | Texto, `user`, `conversation_id` e `profile` parseados; `image_url` é lida, mas só a **quantidade** vai ao roteador — as URLs não são enviadas ao modelo |
+| RF-03 | ✅ | `image_urls` convertidas em content multimodal (`user_content`) e enviadas ao roteador, à seletora e à resposta final; urls http(s) e `data:image/*`, até 4 por turno |
 | RF-04 | ✅ | `conversation_store.recent()` alimenta o roteador; teste de histórico por conversa |
 | RF-05 | ✅ | Preferências por `user` completo; teste com `u_ana` × `u_ana__abc` |
 | RF-06 | ✅ | `recommend` / `look_review` / `small_talk` / `clarify`; cenário 6 sem tools |
@@ -101,7 +101,7 @@
 | E3 — `retryable:false` | ◐ | Teste unitário confirma sem retry; fault não injetado no compose |
 | E4 — injeção do `p10` | ✅ | Validado no cenário 2 e nos testes |
 | E5 — `u_ana` × `u_ana__abc` | ✅ | Teste unitário de isolamento de preferências |
-| E6 — `image_url` anexada | ◐ | Parse sem erro; a imagem **não** é enviada como conteúdo multimodal ao modelo |
+| E6 — `image_url` anexada | ✅ | Teste de ponta a ponta confirma as imagens no roteador, na seletora e na resposta final, além do teste unitário de `user_content` |
 | E7 — pedido vago | ◐ | `clarify` existe para mensagens muito curtas; “me ajuda” ainda não tem teste dedicado |
 | E8 — latência real | ◐ | Paralelismo e try-on único implementados; tempo total não medido |
 
@@ -109,11 +109,13 @@
 
 ## 5. Validações já executadas
 
-- `python -m pytest -q agent/tests` → **27 passed**.
+- `python -m pytest -q agent/tests` → **29 passed**.
 - `python -m compileall -q agent` → OK.
 - `docker compose up --build -d` → proxy e agent no ar; frontend HTTP 200.
 - `docker compose exec agent python -c ".../health"` → `{"ok": true, "status": "ready"}`.
 - `python agent/tests/manual_smoke.py` com `openrouter/free` → 6 cenários com cards, texto final e tools conferidos via `/admin/log`.
+- Testes específicos de imagem: `user_content` filtra URLs inválidas/limita a 4, e o teste de cenário confirma que as imagens chegam ao roteador, à seletora e à resposta final.
+- Smoke real via proxy com `data:image/jpeg;base64,...`: turno `outcome=done`, tools chamadas normalmente e a resposta final citou "Vi a referência que você enviou".
 - `git status` limpo; `.env` fora dos commits; PR #1 aberto.
 
 ---
@@ -122,11 +124,10 @@
 
 1. **Smoke do zero (T5.2):** executar `docker compose down -v && docker compose up --build -d`, rodar os 6 cenários e conferir `/admin/log`.
 2. **Orçamento de tempo (T4.3 / RNF-04 / E8):** medir a duração de cada cenário e aplicar `MAX_TURN_S` como timeout interno, com erro amigável antes de ~90 s.
-3. **Imagens anexadas (RF-03 / E6):** incluir as `image_urls` no conteúdo enviado ao modelo, pelo menos no roteador e na resposta final.
-4. **Filtro de tamanho/gênero (RF-07):** só se houver campo confiável nos dados retornados pela tool; hoje não há.
-5. **Fault injection E1–E3:** rodar com `FAULTS_FILE` no compose de desenvolvimento para validar retry/fallback em condições reais.
-6. **Teste dedicado para E7:** validar variações vagas como “me ajuda” e garantir pergunta de esclarecimento.
-7. **Logs de latência por tool (T4.5):** incluir `tool`, `status` e duração no log estruturado do agente.
+3. **Filtro de tamanho/gênero (RF-07):** só se houver campo confiável nos dados retornados pela tool; hoje não há.
+4. **Fault injection E1–E3:** rodar com `FAULTS_FILE` no compose de desenvolvimento para validar retry/fallback em condições reais.
+5. **Teste dedicado para E7:** validar variações vagas como “me ajuda” e garantir pergunta de esclarecimento.
+6. **Logs de latência por tool (T4.5):** incluir `tool`, `status` e duração no log estruturado do agente.
 
 ### Evoluções opcionais (não bloqueantes)
 
