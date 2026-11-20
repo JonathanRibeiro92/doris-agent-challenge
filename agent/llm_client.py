@@ -1,4 +1,4 @@
-"""Cliente da OpenRouter (API compatível com OpenAI): texto, JSON e streaming."""
+"""Cliente da OpenRouter (API compatível com OpenAI): texto, JSON, streaming e tool calls."""
 from __future__ import annotations
 
 import json
@@ -7,7 +7,7 @@ from typing import Any, AsyncIterator
 import httpx
 
 from config import Settings
-from models import parse_json_object
+from models import ToolCall, ToolCallResult, parse_json_object
 
 
 class LLMError(Exception):
@@ -33,7 +33,8 @@ class LLMClient:
 
     def _payload(self, system: str, user: Any, *, model: str | None,
                  temperature: float, max_tokens: int, stream: bool,
-                 json_mode: bool) -> dict[str, Any]:
+                 json_mode: bool, tools: list[dict[str, Any]] | None = None,
+                 tool_choice: Any = None) -> dict[str, Any]:
         content = user if isinstance(user, list) else [{"type": "text", "text": str(user)}]
         payload: dict[str, Any] = {
             "model": model or self.settings.model,
@@ -47,6 +48,9 @@ class LLMClient:
         }
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = tool_choice or "auto"
         return payload
 
     def _require_key(self) -> None:
@@ -85,6 +89,49 @@ class LLMClient:
         if not parsed:
             raise LLMError("OpenRouter não retornou um JSON válido")
         return parsed
+
+    async def call_tools(self, system: str, user: Any, *, tools: list[dict[str, Any]],
+                         model: str | None = None, temperature: float = 0.1,
+                         max_tokens: int = 900, tool_choice: Any = None) -> ToolCallResult:
+        """Chama o modelo com definições de ferramentas e devolve as `tool_calls`.
+
+        Se o modelo preferir responder em texto (modelos sem suporte a tools), o texto
+        é preservado em `content` para o chamador decidir o fallback.
+        """
+        self._require_key()
+        payload = self._payload(system, user, model=model, temperature=temperature,
+                                max_tokens=max_tokens, stream=False, json_mode=False,
+                                tools=tools, tool_choice=tool_choice)
+        try:
+            response = await self._client.post("/chat/completions", json=payload)
+            response.raise_for_status()
+            body = response.json()
+            choices = body.get("choices")
+            if not isinstance(choices, list) or not choices:
+                raise LLMError("resposta sem choices na OpenRouter")
+            message = choices[0].get("message") or {}
+        except LLMError:
+            raise
+        except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
+            raise LLMError(f"falha no tool calling da OpenRouter: {exc}") from exc
+
+        calls: list[ToolCall] = []
+        for item in message.get("tool_calls") or []:
+            if not isinstance(item, dict):
+                continue
+            function = item.get("function") or {}
+            name = str(function.get("name") or "").strip()
+            if not name:
+                continue
+            arguments = function.get("arguments") or {}
+            if isinstance(arguments, str):
+                arguments = parse_json_object(arguments)
+            if not isinstance(arguments, dict):
+                arguments = {}
+            calls.append(ToolCall(id=str(item.get("id") or ""), name=name,
+                                  arguments=arguments))
+        content = str(message.get("content") or "")
+        return ToolCallResult(content=content, calls=calls)
 
     async def stream_text(self, system: str, user: Any, *, model: str | None = None,
                           temperature: float = 0.4, max_tokens: int = 900) -> AsyncIterator[str]:

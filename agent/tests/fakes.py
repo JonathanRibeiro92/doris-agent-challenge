@@ -3,6 +3,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from llm_client import LLMError
+from models import ToolCallResult
+
 CATALOG = [
     {"search_item_id": "p01", "name": "Camisa de linho branca", "store": "Ateliê Maré",
      "price": 249.9, "currency_symbol": "R$", "type": "TOP", "category": "shirt",
@@ -104,6 +107,14 @@ class FakeLLM:
         self.system_prompts: list[str] = []
         self.json_payloads: list[tuple[str, Any]] = []
         self.llm_inputs: list[tuple[str, str, Any]] = []
+        self.tool_results: list[ToolCallResult] = []
+
+    async def call_tools(self, system: str, user: Any, **kwargs) -> ToolCallResult:
+        self.system_prompts.append(system)
+        self.llm_inputs.append(("tools", system, user))
+        if self.tool_results:
+            return self.tool_results.pop(0)
+        raise LLMError("nenhum tool call simulado")
 
     async def json(self, system: str, user: Any, **kwargs) -> dict[str, Any]:
         self.system_prompts.append(system)

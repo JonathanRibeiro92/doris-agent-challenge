@@ -5,7 +5,7 @@ import pytest
 
 from config import Settings
 from fakes import FakeLLM, FakeTools, route, selected
-from models import ChatRequest, IncomingMessage
+from models import ChatRequest, IncomingMessage, ToolCall, ToolCallResult
 from orchestrator import AgentRuntime
 from pipelines.search import colors_from_text
 
@@ -200,3 +200,67 @@ async def test_attached_images_reach_router_selector_and_final_answer(tmp_path):
                 if part.get("type") == "image_url"]
         assert urls == [http_url, data_url], stage
         assert text_part(content), stage
+
+
+@pytest.mark.asyncio
+async def test_native_tool_call_drives_the_route(tmp_path):
+    llm = FakeLLM(selections=[selected("p01")])
+    llm.tool_results.append(ToolCallResult(calls=[ToolCall(
+        name="recommend",
+        arguments={
+            "queries": ["camisa de linho branca"],
+            "max_price": 300,
+            "colors": ["branco"],
+            "preferences": {"disliked_colors": ["amarelo"]},
+        },
+    )]))
+    tools = FakeTools()
+
+    events = await collect(make_runtime(tmp_path, llm, tools),
+                           make_request("Quero uma camisa branca até 300"))
+
+    assert any(kind == "tools" for kind, _system, _user in llm.llm_inputs)
+    assert not any(kind == "json" and "roteador" in system
+                   for kind, system, _user in llm.llm_inputs)
+    searches = [payload["query"] for call, payload in tools.calls
+                if call == "search_by_text"]
+    assert searches == ["camisa de linho branca"]
+    assert any(call == "garment_creation" and value["id"] == "p01"
+               for call, value in tools.calls)
+    assert "error" not in [event["type"] for event in events]
+
+
+@pytest.mark.asyncio
+async def test_unknown_native_tool_falls_back_to_json_router(tmp_path):
+    llm = FakeLLM(
+        routes=[route(queries=["camisa de linho branca"], constraints={"max_price": 300})],
+        selections=[selected("p01")],
+    )
+    llm.tool_results.append(ToolCallResult(calls=[ToolCall(name="ferramentas_inexistente")]))
+    tools = FakeTools()
+
+    await collect(make_runtime(tmp_path, llm, tools), make_request("Camisa de linho branca"))
+
+    assert any(kind == "tools" for kind, _system, _user in llm.llm_inputs)
+    assert any(kind == "json" and "roteador" in system
+               for kind, system, _user in llm.llm_inputs)
+    searches = [payload["query"] for call, payload in tools.calls
+                if call == "search_by_text"]
+    assert searches == ["camisa de linho branca"]
+
+
+@pytest.mark.asyncio
+async def test_tool_call_text_content_is_reused_as_router_json(tmp_path):
+    llm = FakeLLM(selections=[selected("p01")])
+    llm.tool_results.append(ToolCallResult(content=json.dumps(
+        route(queries=["camisa de linho branca"], constraints={"max_price": 300}))))
+    tools = FakeTools()
+
+    await collect(make_runtime(tmp_path, llm, tools), make_request("Camisa de linho branca"))
+
+    assert any(kind == "tools" for kind, _system, _user in llm.llm_inputs)
+    assert not any(kind == "json" and "roteador" in system
+                   for kind, system, _user in llm.llm_inputs)
+    searches = [payload["query"] for call, payload in tools.calls
+                if call == "search_by_text"]
+    assert searches == ["camisa de linho branca"]

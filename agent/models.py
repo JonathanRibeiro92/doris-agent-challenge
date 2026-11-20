@@ -83,6 +83,25 @@ class ToolEnvelope(BaseModel):
     error: ToolErrorInfo | None = None
 
 
+class ToolCall(BaseModel):
+    """Uma chamada de função devolvida pela OpenRouter."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: str = ""
+    name: str = Field(min_length=1)
+    arguments: dict[str, Any] = Field(default_factory=dict)
+
+
+class ToolCallResult(BaseModel):
+    """Resposta de uma chamada com `tools`: chamadas e eventual texto do modelo."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    content: str = ""
+    calls: list[ToolCall] = Field(default_factory=list)
+
+
 def _clean_text(value: Any) -> str:
     if isinstance(value, str):
         return value.strip()

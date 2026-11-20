@@ -12,7 +12,7 @@
 
 - Branch `solucao`, PR #1 `solucao → main` aberto no repositório privado.
 - Os 6 cenários de avaliação foram implementados e validados pelo proxy com a chave free (`openrouter/free`).
-- 29 testes automatizados passando; `compileall` limpo; `/health` respondendo dentro do compose.
+- 35 testes automatizados passando; `compileall` limpo; `/health` respondendo dentro do compose.
 - O fluxo principal (`search → garment_creation → tryon → show_artifact → resposta`) está completo.
 - Principais pendências: validação `down -v` do zero, medição/aplicação do limite de 100 s, filtro de tamanho/gênero e validação ponta a ponta dos faults E1–E3.
 - Publicar/compartilhar o repositório **não está sendo trabalhado**, por decisão do usuário.
@@ -26,10 +26,10 @@
 | 0 — Ambiente | T0.1, T0.2, T0.3 | ✅ | Branch `solucao`, `.env` ignorado, spec revisada, baseline do compose validado |
 | 1 — Contrato e infra | T1.0, T1.2, T1.3, T1.4, T1.6 | ✅ | Interfaces congeladas em `architecture.md`; cliente de tools, SSE, store e testes prontos |
 | 1 — Contrato e infra | T1.1 | ✅ | Modelos Pydantic v2 em `models.py` validam request, intenção e envelope das tools |
-| 1 — Contrato e infra | T1.5 | ◐ | `LLMClient` faz texto/JSON/stream; **não** usa `tool_calls` nativos (decisão documentada) |
+| 1 — Contrato e infra | T1.5 | ✅ | `LLMClient.call_tools()` envia definições e interpreta `tool_calls`; fallback para JSON/regras |
 | 2 — MVP | T2.1 a T2.5 | ✅ | Roteador, busca/filtro, try-on, integração SSE e cenário 1 validados |
 | 3 — Cenários e memória | T3.1 a T3.4 | ✅ | Opinião de look, small talk, memória de conversa e preferências implementados |
-| 4 — Robustez | T4.1, T4.4 | ✅ | Anti-injection em `p10`; 29 testes cobrindo os 6 cenários, o contrato SSE, os modelos Pydantic e imagens anexadas |
+| 4 — Robustez | T4.1, T4.4 | ✅ | Anti-injection em `p10`; 35 testes cobrindo os 6 cenários, o contrato SSE, os modelos Pydantic, imagens e tool calling |
 | 4 — Robustez | T4.2 | ◐ | Retry/erros/resultado vazio implementados e testados em unidade; falta validar com `FAULTS_FILE` |
 | 4 — Robustez | T4.3 | ◐ | Paralelismo e try-on único prontos; `MAX_TURN_S` existe mas não é aplicado; tempo não medido |
 | 4 — Robustez | T4.5 | ◐ | Logs com `conversation_id`/`user`; falta latência por tool no log do agente |
@@ -43,7 +43,7 @@
 | Modelos Pydantic | Pydantic v2 em `models.py` + parsing tolerante em `parse_request()` | Nenhum: validação automática de tipos no request, na intenção e no envelope das tools |
 | `prompts/system.md` | `answer.md`, `review.md`, `router.md`, `search.md` | Melhor separação por responsabilidade |
 | `preferences.py` separado | Preferências em `conversation_store.py` | Mesmo comportamento; menos um arquivo |
-| Tool calling nativo | Roteador/código decide as tools | Mais previsível e testável; menos flexível para pedidos imprevistos |
+| Tool calling nativo | `call_tools()` escolhe a intenção; execução continua nos pipelines | Modelo ganha flexibilidade sem abrir mão dos filtros, da ordem dos artefatos e do try-on único |
 | Abortar antes de 90 s | Não implementado | Depende do corte de 100 s do proxy |
 
 ---
@@ -109,13 +109,14 @@
 
 ## 5. Validações já executadas
 
-- `python -m pytest -q agent/tests` → **29 passed**.
+- `python -m pytest -q agent/tests` → **35 passed**.
 - `python -m compileall -q agent` → OK.
 - `docker compose up --build -d` → proxy e agent no ar; frontend HTTP 200.
 - `docker compose exec agent python -c ".../health"` → `{"ok": true, "status": "ready"}`.
 - `python agent/tests/manual_smoke.py` com `openrouter/free` → 6 cenários com cards, texto final e tools conferidos via `/admin/log`.
 - Testes específicos de imagem: `user_content` filtra URLs inválidas/limita a 4, e o teste de cenário confirma que as imagens chegam ao roteador, à seletora e à resposta final.
 - Smoke real via proxy com `data:image/jpeg;base64,...`: turno `outcome=done`, tools chamadas normalmente e a resposta final citou "Vi a referência que você enviou".
+- Chamada real à OpenRouter com `ROUTER_TOOLS` (`openrouter/free`) retornou `tool_calls` interpretável: `recommend` com `queries`, `colors`, `max_price` e `types`.
 - `git status` limpo; `.env` fora dos commits; PR #1 aberto.
 
 ---

@@ -10,10 +10,12 @@ from typing import Any, AsyncIterator
 from config import Settings
 from conversation_store import ConversationStore
 from llm_client import LLMClient, LLMError
-from models import MAX_IMAGES_PER_TURN, ChatRequest, RouteResult, TurnContext, user_content
+from models import (MAX_IMAGES_PER_TURN, ChatRequest, RouteResult, ToolCall, ToolCallResult,
+                    TurnContext, parse_json_object, user_content)
 from pipelines import look_review, search as search_pipeline, smalltalk, tryon as tryon_pipeline
 from pipelines.search import colors_from_text
-from prompts import ANSWER, ROUTER
+from prompts import ANSWER, ROUTER, ROUTER_TOOLS
+from tool_definitions import ROUTER_TOOLS as ROUTER_TOOL_DEFINITIONS
 from sse import Progress
 from tools_client import ToolsClient
 
@@ -76,27 +78,48 @@ class AgentRuntime:
             prefs["style"] = "minimalista"
         return prefs
 
-    async def _route(self, ctx: TurnContext) -> RouteResult:
-        state = self.store.get_state(ctx.request.conversation_id)
-        payload = {
-            "mensagem": ctx.request.message.text,
-            "imagens_anexadas": min(len(ctx.request.message.image_urls), MAX_IMAGES_PER_TURN),
-            "perfil": ctx.request.profile,
-            "historico_recente": ctx.history[-6:],
-            "preferencias_conhecidas": ctx.preferences,
-            "peças_vistas_antes": [
-                {"search_item_id": p.get("search_item_id"), "name": p.get("name")}
-                for p in (state.get("products") or [])[:4]
-            ],
-        }
-        content = user_content(json.dumps(payload, ensure_ascii=False),
-                               ctx.request.message.image_urls)
-        try:
-            raw = await self.llm.json(ROUTER, content,
-                                      model=self.settings.router_model, max_tokens=900)
-        except LLMError:
-            return self._heuristic_route(ctx)
+    @staticmethod
+    def _route_from_call(call: ToolCall, ctx: TurnContext) -> dict[str, Any]:
+        """Converte uma `tool_call` nativa no mesmo formato do roteador JSON."""
+        args = call.arguments
+        if call.name == "recommend":
+            queries = [str(q).strip() for q in (args.get("queries") or []) if str(q).strip()][:3]
+            constraints = {}
+            for key in ("max_price", "min_price", "colors", "types"):
+                value = args.get(key)
+                if value is not None and value != []:
+                    constraints[key] = value
+            preferences = args.get("preferences") if isinstance(args.get("preferences"), dict) else {}
+            return {
+                "intent": "recommend",
+                "queries": queries,
+                "constraints": constraints,
+                "preferences": preferences,
+                "reply": "",
+                "uses_context": bool(args.get("uses_context")),
+            }
+        if call.name in {"small_talk", "clarify"}:
+            return {
+                "intent": call.name,
+                "queries": [],
+                "constraints": {},
+                "preferences": {},
+                "reply": str(args.get("reply") or "").strip(),
+                "uses_context": False,
+            }
+        if call.name == "look_review":
+            return {
+                "intent": "look_review",
+                "queries": [],
+                "constraints": {},
+                "preferences": {},
+                "reply": "",
+                "uses_context": False,
+            }
+        raise LLMError(f"ferramenta de roteamento desconhecida: {call.name}")
 
+    def _route_from_raw(self, raw: dict[str, Any], ctx: TurnContext) -> RouteResult:
+        """Valida e normaliza o objeto de roteamento (tool call, JSON ou fallback)."""
         intent = str(raw.get("intent") or "recommend")
         if intent not in {"recommend", "look_review", "small_talk", "clarify"}:
             intent = "recommend"
@@ -116,6 +139,50 @@ class AgentRuntime:
             reply=reply,
             uses_context=bool(raw.get("uses_context")),
         )
+
+    async def _route(self, ctx: TurnContext) -> RouteResult:
+        state = self.store.get_state(ctx.request.conversation_id)
+        payload = {
+            "mensagem": ctx.request.message.text,
+            "imagens_anexadas": min(len(ctx.request.message.image_urls), MAX_IMAGES_PER_TURN),
+            "perfil": ctx.request.profile,
+            "historico_recente": ctx.history[-6:],
+            "preferencias_conhecidas": ctx.preferences,
+            "peças_vistas_antes": [
+                {"search_item_id": p.get("search_item_id"), "name": p.get("name")}
+                for p in (state.get("products") or [])[:4]
+            ],
+        }
+        content = user_content(json.dumps(payload, ensure_ascii=False),
+                               ctx.request.message.image_urls)
+
+        # 1) tool calling nativo: o modelo escolhe a intenção chamando uma função.
+        try:
+            result = await self.llm.call_tools(
+                ROUTER_TOOLS, content, tools=ROUTER_TOOL_DEFINITIONS,
+                model=self.settings.router_model, max_tokens=900,
+            )
+        except LLMError:
+            result = ToolCallResult()
+
+        raw: dict[str, Any] | None = None
+        if result.calls:
+            try:
+                raw = self._route_from_call(result.calls[0], ctx)
+            except LLMError:
+                raw = None
+        elif result.content:
+            raw = parse_json_object(result.content) or None
+
+        # 2) modelos sem suporte a tools: roteador JSON clássico.
+        if raw is None:
+            try:
+                raw = await self.llm.json(ROUTER, content,
+                                          model=self.settings.router_model, max_tokens=900)
+            except LLMError:
+                return self._heuristic_route(ctx)
+
+        return self._route_from_raw(raw, ctx)
 
     @staticmethod
     def _resolve_reference(text: str, previous: list[dict[str, Any]]) -> dict[str, Any] | None:

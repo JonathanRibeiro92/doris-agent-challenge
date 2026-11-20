@@ -89,6 +89,7 @@ agent/
 ├── sse.py                    # helpers de streaming (T1.3)
 ├── tools_client.py           # httpx assíncrono p/ 7 tools (T1.2)
 ├── llm_client.py             # OpenRouter chat + tool calling (T1.5)
+├── tool_definitions.py       # schemas das funções do roteador (T1.5)
 ├── conversation_store.py     # SQLite: mensagens (T1.4)
 ├── preferences.py            # SQLite: preferências por user (T3.4)
 ├── orchestrator.py           # roteador + estado do turno (T2.1, T3.3)
@@ -99,8 +100,9 @@ agent/
 │   ├── look_review.py        # opinião de look (T3.1)
 │   └── smalltalk.py          # resposta direta (T3.2)
 ├── prompts/
-│   ├── system.md             # persona + regras + anti-injection (T1.5, T4.1)
-│   └── router.md             # classificação de intenção (T2.1)
+│   ├── router_tools.md       # persona + regras para tool calling (T1.5, T4.1)
+│   ├── router.md             # classificação de intenção via JSON (fallback, T2.1)
+│   └── answer.md/search.md/review.md  # respostas e seleção
 ├── tests/
 │   ├── test_sse.py / test_tools_client.py / test_store.py  (T1.6)
 │   └── test_scenarios.py                                  (T4.4)
@@ -142,7 +144,7 @@ erDiagram
 | SQLite em arquivo com volume no compose | Simples, sem serviço extra, sobrevive a restart | Não escala horizontalmente — irrelevante aqui |
 | Filtro determinístico em Python antes do LLM | Evita que o modelo "alucine" preço/cor | Menos flexível para pedidos ambíguos; compensar com prompt |
 | Um LLM para rotear + outro para responder (mesmo modelo) | Custo/latência menores | Duas chamadas; usar `gemini-3.8-flash` no roteador se necessário |
-| Tool calling nativo da OpenAI API via OpenRouter | Padrão do ecossistema, compatível com modelos da lista | Alguns modelos (ex.: `jev-latest`) podem variar; testar e ter fallback por prompt |
+| Tool calling nativo da OpenAI API via OpenRouter | Implementado em `LLMClient.call_tools()`; o roteador chama `recommend`/`look_review`/`small_talk`/`clarify` | Modelos sem suporte caem no roteador JSON e depois em regras; a execução das tools do proxy continua nos pipelines |
 | `show_artifact` sempre antes do texto final | Garante que o card apareça no turno correto | Ordem de eventos precisa ser testada (o proxy drena artefatos no `done`) |
 | Máquina de estados própria em vez de LangGraph | Começar rápido e depurar fácil | Menos "pronto para produção"; migrar se sobrar tempo |
 

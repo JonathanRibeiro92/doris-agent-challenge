@@ -9,6 +9,7 @@ def load(name: str) -> str:
 
 
 ROUTER = load("router")
+ROUTER_TOOLS = load("router_tools")
 SEARCH = load("search")
 ANSWER = load("answer")
 REVIEW = load("review")

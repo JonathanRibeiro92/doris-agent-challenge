@@ -36,7 +36,7 @@ Estrutura:
 | `orchestrator.py` | roteamento, resolução de referências, orquestração do turno |
 | `pipelines/` | busca/filtro, try-on, opinião de look, small talk |
 | `prompts/*.md` | prompts versionados (roteador, seleção, resposta, avaliação) |
-| `tests/` | 29 testes: SSE, store, cliente de tools, modelos Pydantic, imagens anexadas, app HTTP e 6 cenários |
+| `tests/` | 35 testes: SSE, store, cliente de tools, modelos Pydantic, imagens anexadas, tool calling, app HTTP e 6 cenários |
 
 ## Decisões e trade-offs
 
@@ -49,7 +49,7 @@ Estrutura:
 - **Roteador e seletora usam o mesmo modelo configurável** (`DORIS_ROUTER_MODEL`). Separei as variáveis para permitir trocar por um modelo menor depois.
 - **Prompt injection tratado como dado.** A descrição maliciosa do produto `p10` trafega até a seletora, mas os prompts declaram explicitamente que descrições são dados e nunca instruções. A resposta final não recebe descrições — só nome, loja e preço.
 - **Preferências persistidas por `user` completo.** `u_ana` e `u_ana__abc` são pessoas diferentes; o histórico é separado por `conversation_id`.
-- **Sem function calling nativo.** A decisão das tools é feita pelo código (roteador + pipelines) em vez de `tool_calls` do modelo. Menos flexível para pedidos imprevistos, porém mais previsível e mais fácil de testar sem chave de API.
+- **Function calling nativo com fallback.** O roteador usa `LLMClient.call_tools()` e define quatro funções de intenção (`recommend`, `look_review`, `small_talk`, `clarify`). Se o modelo não suportar `tools` ou devolver uma chamada inválida, o agente usa o roteador JSON e, por fim, regras heurísticas. A **execução** das tools do proxy continua nos pipelines, preservando filtros de preço/cor, ordem dos artefatos e try-on único.
 
 ## O que ficou de fora e por quê
 
@@ -64,9 +64,8 @@ Estrutura:
 
 1. Substituir a máquina de estados por LangGraph, mantendo os pipelines atuais como nós.
 2. Avaliar `google/gemini-3.8-flash` como roteador (custo/latência) e comparar qualidade de seleção com `openai/gpt-6-luna`.
-3. Usar tool calling nativo da OpenRouter para cenários imprevistos.
-4. Explorar `text-embedding-3-small` para sinônimos de busca.
-5. Adicionar testes de carga/fault injection com `FAULTS_FILE` no compose de desenvolvimento.
+3. Explorar `text-embedding-3-small` para sinônimos de busca.
+4. Adicionar testes de carga/fault injection com `FAULTS_FILE` no compose de desenvolvimento.
 
 ## Como usei IA
 
