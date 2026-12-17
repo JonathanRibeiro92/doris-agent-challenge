@@ -10,6 +10,12 @@ from typing import Any, AsyncIterator
 
 from config import Settings
 from conversation_store import ConversationStore
+from core.context import ContextAssembler, MemoryFact, Message
+from core.memory import (LLMEvaluator, MemoryJob, MemoryProcessor, RuleBasedEvaluator,
+                         Turn)
+from core.model_routing import ComplexityRouter
+from core.tasks import TaskRunner
+from doris_memory import DorisMemoryStore
 from llm_client import LLMClient, LLMError
 from models import (MAX_IMAGES_PER_TURN, ChatRequest, RouteResult, ToolCall, ToolCallResult,
                     TurnContext, parse_json_object, user_content)
@@ -82,20 +88,77 @@ log = logging.getLogger("doris.orchestrator")
 
 class AgentRuntime:
     def __init__(self, settings: Settings | None = None, *, tools: ToolsClient | None = None,
-                 llm: LLMClient | None = None, store: ConversationStore | None = None) -> None:
+                 llm: LLMClient | None = None, store: ConversationStore | None = None,
+                 memory: MemoryProcessor | None = None,
+                 evaluator: Any | None = None) -> None:
         self.settings = settings or Settings.from_env()
         self.tools = tools or ToolsClient(self.settings)
         self.llm = llm or LLMClient(self.settings)
         self.store = store or ConversationStore(self.settings.db_path)
+        # Item 4: um montador de contexto por runtime, configurável por ambiente.
+        self.context_assembler = ContextAssembler(
+            recent_limit=self.settings.context_recent,
+            summary_after=self.settings.context_summary_after,
+            max_chars=self.settings.context_max_chars,
+        )
+        # Item 1: small/large com fallback para as variáveis antigas (testes e .env legado).
+        self.model_router = ComplexityRouter(
+            small_model=self.settings.small_model or self.settings.router_model,
+            large_model=self.settings.large_model or self.settings.model,
+        )
+        self.memory_model = (self.settings.memory_model or self.settings.small_model
+                             or self.settings.router_model)
+        # Item 2: memória roda em tarefa separada; o store é adaptado ao contrato de core.
+        # Item 3: avaliador dedicado e barato, com fallback determinístico.
+        self.memory_evaluator = evaluator or LLMEvaluator(
+            self.llm.json,
+            call_kwargs={"model": self.memory_model, "max_tokens": 500},
+            fallback=RuleBasedEvaluator(),
+            min_score=self.settings.memory_min_score,
+        )
+        self.memory = memory or MemoryProcessor(
+            evaluator=self.memory_evaluator,
+            store=DorisMemoryStore(self.store),
+            snapshot_store=DorisMemoryStore(self.store),
+            runner=TaskRunner(log),
+            logger=log,
+        )
         # Grafo compilado uma vez: cada turno só troca o estado inicial (ctx/progress).
         self.graph = build_turn_graph(self)
 
     async def aclose(self) -> None:
+        try:
+            await self.memory.aclose()
+        except Exception:  # noqa: BLE001
+            pass
         for client in (self.tools, self.llm):
             try:
                 await client.aclose()
             except Exception:  # noqa: BLE001
                 pass
+
+    # ── memória (fora do hot path) ──────────────────────────────────────────
+    async def _load_snapshot(self, req: ChatRequest) -> tuple[
+            list[dict[str, Any]], dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+        """Lê histórico/preferências/memórias sem bloquear o loop e com fallback seguro."""
+
+        def load() -> tuple[list[dict[str, Any]], dict[str, Any],
+                            list[dict[str, Any]], list[dict[str, Any]]]:
+            return (
+                self.store.recent(req.conversation_id, limit=max(
+                    50, self.settings.context_summary_after * 3)),
+                self.store.get_preferences(req.user),
+                self.store.get_memories(req.user),
+                self.store.get_state(req.conversation_id).get("products") or [],
+            )
+
+        try:
+            async with asyncio.timeout(self.settings.memory_load_timeout_s):
+                return await asyncio.to_thread(load)
+        except Exception as exc:  # noqa: BLE001 — memória indisponível não impede a resposta
+            log.warning("falha ao carregar memória conversation_id=%s: %s",
+                        req.conversation_id, exc)
+            return [], {}, [], []
 
     # ── roteamento ───────────────────────────────────────────────────────────
     def _heuristic_route(self, ctx: TurnContext) -> RouteResult:
@@ -215,16 +278,19 @@ class AgentRuntime:
         )
 
     async def _route(self, ctx: TurnContext) -> RouteResult:
-        state = self.store.get_state(ctx.request.conversation_id)
         payload = {
             "mensagem": ctx.request.message.text,
             "imagens_anexadas": min(len(ctx.request.message.image_urls), MAX_IMAGES_PER_TURN),
             "perfil": ctx.request.profile,
+            # Item 4: o roteador e a LLM que responde veem o MESMO pacote de contexto.
+            "contexto": ctx.context,
             "historico_recente": ctx.history[-6:],
+            "resumo": ctx.context.get("summary", ""),
+            "memorias": ctx.context.get("memories", []),
             "preferencias_conhecidas": ctx.preferences,
             "peças_vistas_antes": [
                 {"search_item_id": p.get("search_item_id"), "name": p.get("name")}
-                for p in (state.get("products") or [])[:4]
+                for p in ctx.previous_products[:4]
             ],
         }
         content = user_content(json.dumps(payload, ensure_ascii=False),
@@ -234,7 +300,7 @@ class AgentRuntime:
         try:
             result = await self.llm.call_tools(
                 ROUTER_TOOLS, content, tools=ROUTER_TOOL_DEFINITIONS,
-                model=self.settings.router_model, max_tokens=900,
+                model=ctx.model or self.settings.router_model, max_tokens=900,
             )
         except LLMError:
             result = ToolCallResult()
@@ -252,7 +318,8 @@ class AgentRuntime:
         if raw is None:
             try:
                 raw = await self.llm.json(ROUTER, content,
-                                          model=self.settings.router_model, max_tokens=900)
+                                          model=ctx.model or self.settings.router_model,
+                                          max_tokens=900)
             except LLMError:
                 return self._heuristic_route(ctx)
 
@@ -271,6 +338,8 @@ class AgentRuntime:
     async def _final_answer(self, ctx: TurnContext) -> AsyncIterator[str]:
         payload = {
             "pedido": ctx.request.message.text,
+            # Item 4: histórico/resumo/memórias chegam também a quem escreve a resposta.
+            "contexto": ctx.context,
             "perfil": ctx.request.profile,
             "preferencias": ctx.preferences,
             "pecas": [{
@@ -287,7 +356,7 @@ class AgentRuntime:
                             ctx.request.message.image_urls)
         emitted = 0
         try:
-            async for piece in self.llm.stream_text(ANSWER, user, model=self.settings.model):
+            async for piece in self.llm.stream_text(ANSWER, user, model=ctx.model or self.settings.model):
                 emitted += 1
                 ctx.answer_parts.append(piece)
                 yield piece
@@ -297,7 +366,7 @@ class AgentRuntime:
             if emitted:
                 return
         try:
-            text = await self.llm.text(ANSWER, user, model=self.settings.model)
+            text = await self.llm.text(ANSWER, user, model=ctx.model or self.settings.model)
         except LLMError:
             text = ""
         if not text and ctx.products:
@@ -318,14 +387,51 @@ class AgentRuntime:
         deadline = started + self.settings.max_turn_s
         timings: dict[str, int] = {}
         intent = "unknown"
+        history, preferences, memories, previous_products = await self._load_snapshot(req)
+        package = self.context_assembler.build(
+            history=[Message(role=turn.get("role") or "user",
+                             content=turn.get("content") or "") for turn in history],
+            memories=[MemoryFact(key=item.get("key") or "", value=item.get("value"),
+                                 kind=item.get("kind") or "fact",
+                                 score=float(item.get("score") or 1.0)) for item in memories],
+            current=req.message.text,
+        )
+        log.info(
+            "contexto montado conversation_id=%s history_total=%d recent=%d "
+            "summary=%d memories=%d token_estimate=%d truncated=%s",
+            req.conversation_id, package.history_total, len(package.recent),
+            len(package.summary), len(package.memories), package.token_estimate,
+            package.truncated,
+        )
+        model_choice = self.model_router.choose(
+            req.message.text,
+            image_count=min(len(req.message.image_urls), MAX_IMAGES_PER_TURN),
+            history_turns=package.history_total,
+        )
+        log.info(
+            "model_route conversation_id=%s tier=%s model=%s score=%d reason=%s",
+            req.conversation_id, model_choice.tier, model_choice.model,
+            model_choice.score, model_choice.reason,
+        )
         ctx = TurnContext(
             request=req,
-            history=self.store.recent(req.conversation_id),
-            preferences=self.store.get_preferences(req.user),
+            history=[{"role": message.role, "content": message.content}
+                     for message in package.recent],
+            preferences=preferences,
+            memories=memories,
+            previous_products=previous_products,
+            context=package.as_payload(),
+            model=model_choice.model,
+            model_choice=model_choice.as_dict(),
         )
         progress = Progress()
-        self.store.append_turn(req.conversation_id, req.user, "user", req.message.text,
-                               {"images": len(req.message.image_urls)})
+        try:
+            await asyncio.to_thread(
+                self.store.append_turn, req.conversation_id, req.user, "user",
+                req.message.text, {"images": len(req.message.image_urls)},
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("falha ao registrar turno do usuário %s: %s", req.conversation_id, exc)
         streamed = False
 
         def record_turn(outcome: str, text: str, meta: dict[str, Any] | None = None) -> None:
@@ -338,10 +444,15 @@ class AgentRuntime:
                 "tryon_id": (ctx.tryon or {}).get("tryon_id"),
                 "duration_ms": _ms(started),
                 "timings": timings,
+                "context": ctx.context.get("stats", {}),
+                "model_route": ctx.model_choice,
             }
             if meta:
                 payload.update(meta)
-            self.store.append_turn(req.conversation_id, req.user, "assistant", text, payload)
+            try:
+                self.store.append_turn(req.conversation_id, req.user, "assistant", text, payload)
+            except Exception as exc:  # noqa: BLE001 — telemetria nunca muda a resposta
+                log.warning("falha ao registrar meta do turno %s: %s", req.conversation_id, exc)
             log.info(
                 "turno encerrado conversation_id=%s user=%s intent=%s outcome=%s duration_ms=%d timings=%s",
                 req.conversation_id, req.user, turn_intent, outcome, payload["duration_ms"], timings,
@@ -379,7 +490,17 @@ class AgentRuntime:
                         if part:
                             yield {"type": "text", "delta": part}
 
-                record_turn(initial["outcome"], "".join(ctx.answer_parts))
+                final_text = "".join(ctx.answer_parts)
+                record_turn(initial["outcome"], final_text)
+                # Item 2: decisão/salvamento/consolidação acontecem DEPOIS de todo o
+                # texto ter sido entregue ao transporte, em tarefa separada.
+                self.memory.submit(MemoryJob(
+                    conversation_id=req.conversation_id,
+                    user_id=req.user,
+                    turns=(Turn("user", req.message.text), Turn("assistant", final_text)),
+                    explicit_preferences=dict(ctx.route.preferences) if ctx.route else {},
+                    state={"products": ctx.products} if ctx.products else {},
+                ))
         except asyncio.CancelledError:
             raise
         except TimeoutError:

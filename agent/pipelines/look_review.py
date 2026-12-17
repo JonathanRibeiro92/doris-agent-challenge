@@ -36,7 +36,8 @@ async def run(llm: LLMClient, tools: ToolsClient, settings: Settings,
     content = user_content(text, images)
 
     try:
-        review = await llm.text(REVIEW, content, model=settings.router_model, max_tokens=500)
+        review = await llm.text(REVIEW, content,
+                                model=ctx.model or settings.router_model, max_tokens=500)
         ctx.answer_parts.append(review)
     except LLMError:
         description = str(look.get("description") or "seu look")

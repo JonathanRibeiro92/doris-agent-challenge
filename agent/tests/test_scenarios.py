@@ -59,7 +59,10 @@ def make_request(text: str, user: str = "u_ana", cid: str = "c1",
 
 
 async def collect(runtime: AgentRuntime, request: ChatRequest) -> list[dict]:
-    return [event async for event in runtime.handle(request)]
+    events = [event async for event in runtime.handle(request)]
+    # Item 2: a escrita de memória é assíncrona; os testes esperam o job terminar.
+    await runtime.memory.wait_idle()
+    return events
 
 
 def text_part(user: object) -> str:

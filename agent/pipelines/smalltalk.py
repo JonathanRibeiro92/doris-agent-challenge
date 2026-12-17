@@ -18,6 +18,6 @@ async def run(llm: LLMClient, settings: Settings, ctx: TurnContext) -> str:
         return ctx.route.reply
     try:
         return await llm.text(SYSTEM, ctx.request.message.text,
-                              model=settings.router_model, max_tokens=250)
+                              model=ctx.model or settings.router_model, max_tokens=250)
     except LLMError:
         return "Oi! Posso te ajudar a encontrar peças, montar looks ou opinar sobre o que você está usando."

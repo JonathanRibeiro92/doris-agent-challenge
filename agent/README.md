@@ -22,6 +22,8 @@ flowchart LR
         PIP["pipelines/<br/>search · tryon · review · smalltalk"]
         TC["tools_client.py<br/>httpx + retry de 5xx"]
         LLM["llm_client.py<br/>tool calling + stream"]
+        CORE["core/<br/>contexto · roteamento · memória · tarefas"]
+        ADAPT["doris_memory.py<br/>adapters de persistência"]
         DB[("conversation_store.py<br/>SQLite")]
     end
 
@@ -31,6 +33,9 @@ flowchart LR
     CHAT -->|request OpenAI + metadata| API
     API -->|eventos internos| ORC
     ORC -->|ctx + Progress| GRAPH
+    ORC --> CORE
+    CORE --> ADAPT
+    ADAPT --> DB
     GRAPH --> PIP
     PIP --> TC
     PIP --> LLM
@@ -50,12 +55,13 @@ O agente não chama `/admin/*` nem `/conversations/*` no proxy; a única chamada
 Fluxo de um turno:
 
 1. `app.py` valida o request e abre o stream SSE.
-2. `orchestrator.py` carrega histórico (`conversation_id`) e preferências (`user` completo), monta o estado do grafo e persiste o turno com `outcome`, `duration_ms` e tempos por etapa.
+2. `orchestrator.py` carrega histórico (`conversation_id`) e preferências (`user` completo) em thread com timeout, monta com `core.ContextAssembler` um pacote de contexto (janela recente + resumo das mensagens antigas + memórias) dentro de orçamento, escolhe o modelo com `core.ComplexityRouter`, monta o estado do grafo e persiste o turno com `outcome`, `duration_ms`, estatísticas de contexto e a decisão do modelo.
 3. `graph.py` executa o LangGraph: o nó `route` escolhe a intenção (`recommend`, `look_review`, `small_talk`, `clarify`) com `tool_calls` nativos — com fallback para JSON e regras — e as arestas condicionais levam ao pipeline correspondente.
 4. `pipelines/search.py` busca (até 3 queries em paralelo), **filtra preço, cor, tipo, gênero e tamanho no agente** e delega a escolha final ao LLM com fallback determinístico.
 5. `pipelines/tryon.py` cria as peças em paralelo (máx. 2), gera **um** try-on e publica os cards (`PRODUCT` e `TRYON_CARD`).
 6. `pipelines/look_review.py` e `smalltalk.py` cobrem opinião sobre look, conversa fora do domínio e pedidos vagos (E7): `clarify` vira pergunta de esclarecimento no nó `small_talk`, sem chamar tools.
-7. O nó `answer` transmite a resposta final token a token via `stream_text` da OpenRouter, com fallback para texto único; o nó `finalize` fecha o grafo.
+7. O nó `answer` transmite a resposta final token a token via `stream_text` da OpenRouter, com o **mesmo pacote de contexto** usado pelo roteador; o nó `finalize` fecha o grafo.
+8. Depois de todo o texto entregue, `core.MemoryProcessor` avalia o turno em tarefa separada com uma LLM barata (`DORIS_MEMORY_MODEL`), grava o que vale memória e registra em `memory_decisions` tanto os salvos quanto os descartados e seus motivos. Uma falha nessa etapa apenas gera warning no log; a resposta já foi enviada.
 
 Eventos internos (`{"type": "feedback"|"text"|"error"}`) saem dos nós pelo canal `custom` do LangGraph e são convertidos pelo `app.py` para chunks SSE. O `Progress` vive no estado do grafo e mantém o mesmo `id` entre `running` e `done/error`, como o frontend espera.
 
@@ -90,12 +96,28 @@ Estrutura:
 | `tools_client.py` | cliente httpx das 7 tools, envelope `ok/data/error`, retry de 5xx `retryable` |
 | `llm_client.py` | OpenRouter: JSON, texto, streaming e `call_tools()` |
 | `tool_definitions.py` | schemas das funções de intenção usadas no tool calling |
-| `conversation_store.py` | SQLite: histórico por conversa, estado da busca e preferências por usuário |
-| `orchestrator.py` | adaptação HTTP/SSE, roteamento, resolução de referências, resposta final e medição do turno |
+| `conversation_store.py` | SQLite: histórico por conversa, estado da busca, preferências, memórias e auditoria das decisões |
+| `core/` | componentes reutilizáveis e desacoplados: `ContextAssembler`, `ComplexityRouter`, `MemoryProcessor`/`LLMEvaluator`/`RuleBasedEvaluator`, `TaskRunner` (ver `core/README.md`) |
+| `doris_memory.py` | adaptadores que ligam os protocolos de `core.memory` ao SQLite da Doris |
+| `orchestrator.py` | adaptação HTTP/SSE, montagem de contexto, roteamento de modelo, resolução de referências, resposta final e medição do turno |
 | `graph.py` | máquina de estados LangGraph: nós, arestas condicionais e stream `custom` dos eventos |
 | `pipelines/` | busca/filtro, try-on, opinião de look, small talk — agora são os nós do grafo |
 | `prompts/*.md` | prompts versionados (roteador e roteador com tools, seleção, resposta, avaliação) |
-| `tests/` | 71 testes: SSE, store, cliente de tools, filtros, modelos Pydantic, imagens anexadas, tool calling, grafo LangGraph, tempo/timeout, logs, app HTTP, faults E1–E3, E7 (pedido vago), pedidos fora do domínio e 6 cenários |
+| `tests/` | 88 testes: SSE, store, cliente de tools, filtros, modelos Pydantic, imagens anexadas, tool calling, grafo LangGraph, tempo/timeout, logs, app HTTP, faults E1–E3, E7 (pedido vago), pedidos fora do domínio, 6 cenários e as 5 melhorias (contexto, roteamento, memória assíncrona, avaliação e reuso) |
+
+## Melhorias implementadas (4 → 1 → 2 → 3 → 5)
+
+A ordem seguiu a instrução recebida: contexto primeiro, depois roteamento de modelos, memória fora do hot path, avaliação do que guardar e, por fim, generalização. Nada que já funcionava foi removido: os defaults preservam o comportamento anterior e as variáveis antigas continuam valendo.
+
+| # | Diagnóstico | Mudança (o que e por quê) | Como verificar |
+|---|---|---|---|
+| 4 | `ctx.history` ia só para o roteador; `_final_answer` não via histórico, então "vou viajar pra Tóquio" + "essa viagem" não podia ser resolvido pela LLM que responde | `ContextAssembler` monta janela recente, resumo extractivo das mensagens antigas e memórias com orçamento de caracteres/tokens; o pacote entra em roteador, seletora e resposta final; `meta` traz `context.stats` | `python -m pytest -q agent/tests/test_context_engineering.py` (regressão Tóquio + orçamento) |
+| 1 | Havia dois modelos estáticos por função da chamada, sem critério nem log | `ComplexityRouter` classifica saudação/pergunta simples → modelo pequeno e texto longo, código, raciocínio, restrições, imagens ou histórico longo → modelo grande; na dúvida, grande. Modelo e motivo vão para log e `meta.model_route` | `python -m pytest -q agent/tests/test_model_routing.py` |
+| 2 | Leituras/escritas SQLite e futura avaliação com LLM ficavam na linha da resposta; falha de store derrubava o turno | leituras em thread com `DORIS_MEMORY_LOAD_TIMEOUT_S` e fallback vazio; decisão, salvamento e snapshot viram job no `TaskRunner` enviado **após** o texto; erros viram warning | `python -m pytest -q agent/tests/test_memory_off_hot_path.py` (resposta em <0,15 s com avaliador bloqueado; store quebrado não muda a resposta) |
+| 3 | Só existia avaliação determinística e não havia registro do que foi descartado | `LLMEvaluator` usa `DORIS_MEMORY_MODEL` com `DORIS_MEMORY_MIN_SCORE`; prompt separa fatos duráveis/preferências/decisões de ruído; fallback determinístico; `memory_decisions` e logs registram save/discard com motivo e score | `python -m pytest -q agent/tests/test_memory_evaluation.py` |
+| 5 | As peças ainda não estavam documentadas nem provadas fora da Doris | contratos em `agent/core/README.md` com exemplo de scanner automotivo; `LLMEvaluator` aceita prompt injetável; teste usa somente `core/` e domínio de diagnóstico | `python -m pytest -q agent/tests/test_core_reuse.py` |
+
+Auditoria: `agent/tests/manual_smoke.py` + `GET /admin/log?conversation_id=<id>` continuam mostrando as tools chamadas; o `meta` do turno no SQLite agora traz também `context` e `model_route`.
 
 ## Decisões e trade-offs
 
@@ -107,7 +129,7 @@ Estrutura:
 - **Orçamento de tempo aplicado.** `MAX_TURN_S` (padrão 92 s) envolve o turno com `asyncio.timeout_at`. Se estourar, o agente emite feedback de erro, uma mensagem amigável e grava `outcome=timeout` — antes do corte de 100 s do proxy. A duração total e a de cada etapa (`route_ms`, `search_ms`, `tryon_ms`, `answer_ms`/`review_ms`) vão para o `meta` do turno e para o log.
 - **Log estruturado sem `/admin/*`.** A linha do turno traz `conversation_id`, `user`, `intent`, `outcome` e `duration_ms`; cada chamada de tool traz `conversation_id`, `tool`, `status`, `attempt` e `duration_ms`. Com isso dá para reconstruir um turno apenas pelo log do container.
 - **SQLite em arquivo com volume `agent-data`.** Simples e suficiente para 3 personas; não escala horizontalmente, o que não é requisito aqui.
-- **Roteador e seletora usam o mesmo modelo configurável** (`DORIS_ROUTER_MODEL`). Separei as variáveis para permitir trocar por um modelo menor depois.
+- **Modelo por complexidade, com fallback seguro.** `DORIS_SMALL_MODEL` e `DORIS_LARGE_MODEL` têm defaults derivados de `DORIS_ROUTER_MODEL`/`DORIS_MODEL`. Saudações e perguntas factuais curtas usam o pequeno; tarefas com restrições, código, raciocínio, imagens ou histórico longo usam o grande, e a decisão (com motivo) fica no log e no `meta` do turno. O avaliador de memória usa `DORIS_MEMORY_MODEL`, separado do hot path. Resumo extractivo foi escolhido em vez de resumo com LLM para não adicionar custo/latência à resposta.
 - **Prompt injection tratado como dado.** A descrição maliciosa do produto `p10` trafega até a seletora, mas os prompts declaram explicitamente que descrições são dados e nunca instruções. A resposta final não recebe descrições — só nome, loja e preço.
 - **Preferências persistidas por `user` completo.** `u_ana` e `u_ana__abc` são pessoas diferentes; o histórico é separado por `conversation_id`.
 - **Function calling nativo com fallback.** O roteador usa `LLMClient.call_tools()` e define quatro funções de intenção (`recommend`, `look_review`, `small_talk`, `clarify`). Se o modelo não suportar `tools` ou devolver uma chamada inválida, o agente usa o roteador JSON e, por fim, regras heurísticas. A **execução** das tools do proxy continua nos pipelines, preservando filtros de preço/cor, ordem dos artefatos e try-on único.
@@ -160,7 +182,9 @@ docker compose up --build
 # saúde do agente (rede interna): docker compose exec agent python -c "import httpx; print(httpx.get('http://localhost:8000/health').json())"
 ```
 
-Variáveis opcionais do agente (via `.env`): `DORIS_MODEL`, `DORIS_ROUTER_MODEL`, `OPENROUTER_BASE_URL`, `AGENT_DB_PATH`, `TOOL_TIMEOUT_S`, `LLM_TIMEOUT_S`, `TOOL_MAX_RETRIES`, `MAX_TURN_S`.
+Variáveis opcionais do agente (via `.env`): `DORIS_MODEL`, `DORIS_ROUTER_MODEL`, `DORIS_SMALL_MODEL`, `DORIS_LARGE_MODEL`, `DORIS_MEMORY_MODEL`, `DORIS_CONTEXT_RECENT`, `DORIS_CONTEXT_SUMMARY_AFTER`, `DORIS_CONTEXT_MAX_CHARS`, `DORIS_MEMORY_LOAD_TIMEOUT_S`, `DORIS_MEMORY_MIN_SCORE`, `OPENROUTER_BASE_URL`, `AGENT_DB_PATH`, `TOOL_TIMEOUT_S`, `LLM_TIMEOUT_S`, `TOOL_MAX_RETRIES`, `MAX_TURN_S`.
+
+No Windows, a suíte completa do proxy precisa de UTF-8 nos seeds: `$env:PYTHONUTF8 = "1"; python -m pytest -q`. Sem isso, o carregador de seeds falha com `UnicodeDecodeError` (cp1252) — problema de encoding do checkout, não do agente.
 
 ### Usando uma chave que só acessa modelos free
 

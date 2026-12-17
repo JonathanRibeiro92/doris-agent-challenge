@@ -61,6 +61,13 @@ class TurnContext(BaseModel):
     products: list[dict[str, Any]] = Field(default_factory=list)
     tryon: dict[str, Any] | None = None
     answer_parts: list[str] = Field(default_factory=list)
+    # Item 4: contexto já montado (janela/resumo/memórias) e dados vindos do store.
+    context: dict[str, Any] = Field(default_factory=dict)
+    memories: list[dict[str, Any]] = Field(default_factory=list)
+    previous_products: list[dict[str, Any]] = Field(default_factory=list)
+    # Item 1: modelo escolhido para este turno e auditoria da decisão.
+    model: str = ""
+    model_choice: dict[str, Any] = Field(default_factory=dict)
 
 
 class ToolErrorInfo(BaseModel):

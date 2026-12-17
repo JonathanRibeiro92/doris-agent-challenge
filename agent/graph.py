@@ -91,7 +91,8 @@ class TurnGraph:
         state["timings"]["route_ms"] = _ms(started)
         writer(progress.update("route", "Entendido"))
         if ctx.route.preferences:
-            self.runtime.store.save_preferences(ctx.request.user, ctx.route.preferences)
+            # Item 2: a gravação em disco foi para o job de memória; aqui apenas
+            # atualizamos o estado em memória usado pela seletora/resposta deste turno.
             ctx.preferences.update({k: v for k, v in ctx.route.preferences.items() if v})
         return {"intent": ctx.route.intent}
 
@@ -121,7 +122,7 @@ class TurnGraph:
         ctx = state["ctx"]
         progress = state["progress"]
         writer = get_stream_writer()
-        previous = self.runtime.store.get_state(ctx.request.conversation_id).get("products") or []
+        previous = ctx.previous_products
         resolved = (self.runtime._resolve_reference(ctx.request.message.text, previous)
                     if ctx.route and ctx.route.uses_context else None)
         if resolved:
@@ -142,8 +143,7 @@ class TurnGraph:
                 ctx.answer_parts.append(
                     "Não encontrei peças com essas características no catálogo. "
                     "Posso tentar uma busca mais ampla se você quiser.")
-        elif not resolved:
-            self.runtime.store.save_state(ctx.request.conversation_id, {"products": ctx.products})
+        # O estado da busca também é consolidado pelo job de memória (fora do hot path).
         return {}
 
     async def _tryon(self, state: GraphState) -> dict[str, Any]:

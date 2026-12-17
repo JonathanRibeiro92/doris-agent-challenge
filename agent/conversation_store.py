@@ -41,6 +41,29 @@ class ConversationStore:
                     payload         TEXT NOT NULL,
                     updated_at      TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS memories (
+                    user_id     TEXT NOT NULL,
+                    kind        TEXT NOT NULL,
+                    key         TEXT NOT NULL,
+                    value       TEXT NOT NULL,
+                    score       REAL NOT NULL,
+                    source      TEXT,
+                    updated_at  TEXT NOT NULL,
+                    PRIMARY KEY (user_id, kind, key)
+                );
+                CREATE TABLE IF NOT EXISTS memory_decisions (
+                    conversation_id TEXT NOT NULL,
+                    seq             INTEGER NOT NULL,
+                    user_id         TEXT NOT NULL,
+                    action          TEXT NOT NULL,
+                    kind            TEXT,
+                    key             TEXT,
+                    value           TEXT,
+                    reason          TEXT,
+                    score           REAL,
+                    created_at      TEXT NOT NULL,
+                    PRIMARY KEY (conversation_id, seq)
+                );
                 """
             )
 
@@ -118,3 +141,75 @@ class ConversationStore:
         except ValueError:
             return {}
         return parsed if isinstance(parsed, dict) else {}
+
+    # ── memórias duráveis e auditoria das decisões ────────────────────────────
+    def save_memories(self, user_id: str, items: list[dict[str, Any]]) -> None:
+        """Salva fatos/decisões avaliados fora do hot path."""
+        if not items:
+            return
+        with self._connect() as conn:
+            for item in items:
+                key = str(item.get("key") or "").strip()
+                if not key:
+                    continue
+                conn.execute(
+                    "INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(user_id, kind, key) DO UPDATE SET "
+                    "value=excluded.value, score=excluded.score, "
+                    "source=excluded.source, updated_at=excluded.updated_at",
+                    (user_id, str(item.get("kind") or "fact"), key,
+                     json.dumps(item.get("value"), ensure_ascii=False),
+                     float(item.get("score") or 1.0), str(item.get("source") or ""), _now()),
+                )
+
+    def get_memories(self, user_id: str, limit: int = 20) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT kind, key, value, score, source FROM memories WHERE user_id = ? "
+                "ORDER BY score DESC, updated_at DESC LIMIT ?", (user_id, limit)
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for kind, key, value, score, source in rows:
+            try:
+                parsed = json.loads(value)
+            except (TypeError, ValueError):
+                parsed = value
+            out.append({"kind": kind, "key": key, "value": parsed,
+                        "score": score, "source": source})
+        return out
+
+    def log_memory_decisions(self, cid: str, user_id: str,
+                             items: list[dict[str, Any]]) -> None:
+        """Registro auditável do que foi guardado e do que foi descartado."""
+        if not items:
+            return
+        with self._connect() as conn:
+            seq = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM memory_decisions WHERE conversation_id = ?",
+                (cid,),
+            ).fetchone()[0]
+            for item in items:
+                conn.execute(
+                    "INSERT INTO memory_decisions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (cid, seq, user_id, str(item.get("action") or "discard"),
+                     str(item.get("kind") or ""), str(item.get("key") or ""),
+                     json.dumps(item.get("value"), ensure_ascii=False),
+                     str(item.get("reason") or ""), float(item.get("score") or 0.0), _now()),
+                )
+                seq += 1
+
+    def memory_log(self, cid: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT action, kind, key, value, reason, score FROM memory_decisions "
+                "WHERE conversation_id = ? ORDER BY seq", (cid,)
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for action, kind, key, value, reason, score in rows:
+            try:
+                parsed = json.loads(value)
+            except (TypeError, ValueError):
+                parsed = value
+            out.append({"action": action, "kind": kind, "key": key,
+                        "value": parsed, "reason": reason, "score": score})
+        return out

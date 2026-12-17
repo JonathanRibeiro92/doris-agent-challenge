@@ -120,6 +120,10 @@ class FakeLLM:
         self.system_prompts.append(system)
         self.json_payloads.append((system, user))
         self.llm_inputs.append(("json", system, user))
+        # Item 3: o avaliador de memória é uma chamada separada; não pode consumir
+        # as respostas simuladas do roteador/seletora.
+        if "avaliador de memória" in system:
+            return {"save": [], "discard": []}
         if "roteador" in system:
             return self.routes.pop(0) if self.routes else {}
         return self.selections.pop(0) if self.selections else {"selected": []}

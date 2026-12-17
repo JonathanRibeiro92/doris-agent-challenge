@@ -41,6 +41,7 @@ async def _turn(tmp_path: Any, llm: FakeLLM, text: str, cid: str = "offdomain"):
         message=IncomingMessage(text=text),
     )
     events = [event async for event in runtime.handle(request)]
+    await runtime.memory.wait_idle()
     final = " ".join(" ".join(str(e.get("delta", "")) for e in events
                               if e.get("type") == "text").split())
     return runtime, tools, events, final

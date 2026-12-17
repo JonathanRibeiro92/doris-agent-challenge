@@ -207,6 +207,7 @@ async def _select(llm: LLMClient, settings: Settings, ctx: TurnContext,
     } for p in candidates]
     payload = {
         "pedido": ctx.request.message.text,
+        "contexto": ctx.context,
         "imagens_anexadas": min(len(ctx.request.message.image_urls), MAX_IMAGES_PER_TURN),
         "restricoes": ctx.route.constraints if ctx.route else {},
         "preferencias": ctx.preferences,
@@ -217,7 +218,7 @@ async def _select(llm: LLMClient, settings: Settings, ctx: TurnContext,
                            ctx.request.message.image_urls)
     try:
         result = await llm.json(SEARCH, content,
-                                model=settings.router_model, max_tokens=700)
+                                model=ctx.model or settings.router_model, max_tokens=700)
         chosen = result.get("selected") or []
         ids = [str(item.get("search_item_id")) for item in chosen
                if isinstance(item, dict) and item.get("search_item_id")][:2]
